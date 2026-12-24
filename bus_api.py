@@ -17,6 +17,16 @@ CODE_TO_CITY = {
 }
 CITY_ORDER = list(CODE_TO_CITY.values()) + ["其他地區"]
 
+# 僅保留真正的客運站、轉運站與國道主要上下客樞紐，過濾路邊一般公車站牌
+HUB_KEYS = [
+    "轉運", "總站", "客運", "車站", "朝馬", "水湳", "中港", "干城",
+    "經國", "重陽", "清大", "交大", "頭份", "竹南", "員林", "草屯",
+    "埔里", "日月潭", "溪頭", "西螺", "斗六", "北港", "民雄", "麻豆",
+    "新營", "永康", "仁德", "楠梓", "岡山", "建國", "九如", "潮州",
+    "東港", "枋寮", "恆春", "墾丁", "礁溪", "羅東", "蘇澳", "機場"
+]
+EXCLUDE_KEYS = ["新光", "遠百", "百貨", "國小", "國中", "高中", "大學", "醫院", "路口", "公園", "市場", "廟", "宮"]
+
 def sort_cities(cs):
     return sorted(cs, key=lambda x: CITY_ORDER.index(x) if x in CITY_ORDER else 99)
 
@@ -27,13 +37,23 @@ def get_token(cid, csec):
     r.raise_for_status()
     return r.json()["access_token"]
 
-@st.cache_data(ttl=86400, show_spinner="載入全台所有縣市客運總站與中途停靠站...")
+@st.cache_data(ttl=86400, show_spinner="載入全台主要客運站與轉運站...")
 def load_network(tok):
     hdr = {"Authorization": f"Bearer {tok}"}
     r_res = requests.get(f"{API_BASE}/Route/InterCity?$format=JSON", headers=hdr, timeout=15).json()
-    op_map = {}
+    op_map, endpoints = {}, set()
     for x in r_res:
         op_map[x["RouteUID"]] = x["Operators"][0]["OperatorName"]["Zh_tw"] if x.get("Operators") else "客運業者"
+        for k in ["DepartureStopNameZh", "DestinationStopNameZh"]:
+            if x.get(k):
+                endpoints.add(x[k].strip())
+
+    def is_valid_hub(name):
+        if name in endpoints:
+            return True
+        if any(bad in name for bad in EXCLUDE_KEYS) and "轉運" not in name and "客運" not in name:
+            return False
+        return any(k in name for k in HUB_KEYS)
 
     s_res = requests.get(f"{API_BASE}/StopOfRoute/InterCity?$format=JSON", headers=hdr, timeout=20).json()
     routes, pairs = [], set()
@@ -44,7 +64,7 @@ def load_network(tok):
         for stp in x.get("Stops", []):
             nm = stp["StopName"]["Zh_tw"].strip()
             ct = CODE_TO_CITY.get(stp.get("LocationCityCode", ""), "其他地區")
-            if nm and (not stops or stops[-1][0] != nm):
+            if nm and is_valid_hub(nm) and (not stops or stops[-1][0] != nm):
                 stops.append((nm, ct))
         if len(stops) >= 2:
             routes.append({"id": rid, "co": co, "stops": [s[0] for s in stops]})
