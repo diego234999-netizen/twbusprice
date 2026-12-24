@@ -70,7 +70,6 @@ def fetch_route_details(token, route_id, company, origin, dest, weekday_idx):
                             base_price = int(f["Price"])
                         elif f.get("FareClass") in [2, 3] and half_price is None:
                             half_price = int(f["Price"])
-            # 若單一 OD 比對無結果，取該路線最高全票作為端點票價估算
             if base_price is None and item.get("ODFares"):
                 all_p = [int(f["Price"]) for od in item["ODFares"] for f in od.get("Fares", []) if f.get("FareClass") == 1]
                 if all_p:
@@ -141,16 +140,14 @@ except Exception as e:
     st.error(f"TDX 連線失敗：{e}")
     st.stop()
 
-# 整理全台出發站清單，並預設選取「臺北轉運站」
 all_origins = sorted(routes_df["origin"].unique())
 default_origin_idx = next((i for i, s in enumerate(all_origins) if "臺北轉運站" in s), 0)
 
 with st.container(border=True):
     col1, col2, col3, col4 = st.columns(4)
     with col1:
-        origin = st.selectbox("出發站（可直接輸入搜尋）", all_origins, index=default_origin_idx)
+        origin = st.selectbox("出發站（可點選或直接打字搜尋）", all_origins, index=default_origin_idx)
     with col2:
-        # 依據選定的出發站，動態篩選出有班次的目的站
         valid_dests = sorted(routes_df[routes_df["origin"] == origin]["dest"].unique())
         default_dest_idx = next((i for i, s in enumerate(valid_dests) if "臺中" in s or "朝馬" in s), 0)
         dest = st.selectbox("目的站（已自動過濾可達站點）", valid_dests, index=default_dest_idx)
@@ -209,15 +206,26 @@ else:
 
         for _, row in res_df.iterrows():
             is_cheapest = row["final_price"] == min_price
-            card_bg = "#FFFBEB" if is_cheapest else "#FFFFFF"
-            border_color = "#F59E0B" if is_cheapest else "#E5E7EB"
-            badge = " 🔥 最低票價" if is_cheapest else ""
-            price_color = "#D97706" if is_cheapest else "#111827"
             booking_url = next((v for k, v in BOOKING_LINKS.items() if k in row["company"]), DEFAULT_BUS_URL)
 
-            c1, c2 = st.columns([5, 1])
-            with c1:
-                card_html = (
-                    f'<div style="background-color:{card_bg}; border:2px solid {border_color}; border-radius:12px; padding:14px 18px; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap;">'
-                    f'<div style="min-width:200px;"><div style="font-size:18px; font-weight:bold; color:#1F2937;">{row["company"]} <span style="font-size:14px; color:#6B7280;">({row["route"]} 路線)</span><span style="color:#D97706; font-size:14px;">{badge}</span></div>'
-                    f'<div style="font-size:13px; color:#6B7280; margin-top:4px;">{row["note"]}</div></div>'
+            with st.container(border=True):
+                c_info, c_time, c_price, c_btn = st.columns([2.5, 2, 1.5, 1.2])
+                with c_info:
+                    if is_cheapest:
+                        st.markdown(f"#### :orange[{row['company']}] ({row['route']} 路線)")
+                        st.markdown(":orange-background[**🔥 全場最低票價**]")
+                    else:
+                        st.markdown(f"#### {row['company']} ({row['route']} 路線)")
+                    st.caption(row["note"])
+                with c_time:
+                    st.markdown(f"#### {row['dep']} ➔ {row['arr']}")
+                    st.caption(f"{row['origin']} → {row['dest']}")
+                with c_price:
+                    if is_cheapest:
+                        st.markdown(f"#### :orange[NT$ {row['final_price']}]")
+                    else:
+                        st.markdown(f"#### NT$ {row['final_price']}")
+                    st.caption("官方申報票價")
+                with c_btn:
+                    st.write("")
+                    st.link_button("查空位/訂票", booking_url, use_container_width=True)
