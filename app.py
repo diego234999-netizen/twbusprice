@@ -1,157 +1,225 @@
 import streamlit as st
 import pandas as pd
+import requests
 from datetime import datetime, time
 
-# 頁面基本設定
-st.set_page_config(
-    page_title="全台客運比價與剩餘座位查詢",
-    page_icon="🚌",
-    layout="wide"
-)
+st.set_page_config(page_title="全台客運比價與剩餘座位查詢", page_icon="🚌", layout="wide")
 
-# 模擬全台各家客運班次資料（未來可替換為 TDX API 或資料庫查詢）
-@st.cache_data
-def load_bus_data():
-    data = [
-        {"company": "國光客運", "route": "1819", "origin": "台北轉運站", "dest": "台中朝馬", "dep": "08:00", "arr": "10:20", "base_price": 300, "seats": 12, "note": "三排座 / 免費Wi-Fi"},
-        {"company": "統聯客運", "route": "1619", "origin": "台北轉運站", "dest": "台中朝馬", "dep": "08:15", "arr": "10:35", "base_price": 290, "seats": 5, "note": "優惠時段"},
-        {"company": "和欣客運", "route": "7500", "origin": "台北轉運站", "dest": "台中朝馬", "dep": "08:30", "arr": "10:45", "base_price": 320, "seats": 18, "note": "白金臥艙座椅"},
-        {"company": "統聯客運", "route": "1619", "origin": "台北轉運站", "dest": "台中朝馬", "dep": "09:00", "arr": "11:20", "base_price": 260, "seats": 3, "note": "促銷離峰票"},
-        {"company": "國光客運", "route": "1819", "origin": "台北轉運站", "dest": "台中朝馬", "dep": "09:30", "arr": "11:50", "base_price": 300, "seats": 0, "note": "已售完"},
-        {"company": "和欣客運", "route": "7500", "origin": "台中朝馬", "dest": "台南轉運站", "dep": "10:00", "arr": "11:50", "base_price": 250, "seats": 9, "note": "三排座"},
-        {"company": "統聯客運", "route": "1625", "origin": "台中朝馬", "dest": "台南轉運站", "dep": "10:20", "arr": "12:15", "base_price": 220, "seats": 14, "note": "平日優惠"},
-        {"company": "葛瑪蘭客運", "route": "1915", "origin": "板橋轉運站", "dest": "宜蘭轉運站", "dep": "09:10", "arr": "10:30", "base_price": 145, "seats": 20, "note": "雪隧直達"},
-        {"company": "首都客運", "route": "1572", "origin": "台北轉運站", "dest": "宜蘭轉運站", "dep": "09:20", "arr": "10:35", "base_price": 140, "seats": 7, "note": "班次密集"},
-    ]
-    return pd.DataFrame(data)
+# 各大客運官網訂票連結
+BOOKING_LINKS = {
+    "國光客運": "https://kingbus.com.tw",
+    "統聯客運": "https://ubus.com.tw",
+    "和欣客運": "https://ebus.com.tw",
+    "葛瑪蘭客運": "https://kamalan.com.tw",
+    "首都客運": "https://capital-bus.com.tw",
+}
 
-# 依據乘客特質計算折扣票價
-def calculate_price(base_price, passenger_type, is_weekend):
-    if passenger_type == "敬老票 (65歲以上)":
-        return int(round(base_price * 0.5))
-    elif passenger_type == "愛心票 (身心障礙及陪伴者)":
-        return int(round(base_price * 0.5))
-    elif passenger_type == "學生票 (需出示學生證)":
-        # 假設學生平日約 85 折、假日約 9 折
+# 1. 取得 TDX Access Token（快取 20 小時）
+@st.cache_data(ttl=72000, show_spinner=False)
+def get_tdx_token(client_id, client_secret):
+    url = "https://transportdata.tw"
+    payload = {
+        "grant_type": "client_credentials",
+        "client_id": client_id,
+        "client_secret": client_secret,
+    }
+    res = requests.post(url, data=payload, timeout=10)
+    res.raise_for_status()
+    return res.json()["access_token"]
+
+# 2. 抓取全台國道/公路客運路線清單（快取 24 小時）
+@st.cache_data(ttl=86400, show_spinner="正在載入全台客運路線資料...")
+def fetch_intercity_routes(token):
+    url = "https://transportdata.tw"
+    headers = {"Authorization": f"Bearer {token}"}
+    res = requests.get(url, headers=headers, timeout=15)
+    res.raise_for_status()
+    routes = []
+    for r in res.json():
+        dep = r.get("DepartureStopNameZh", "")
+        dest = r.get("DestinationStopNameZh", "")
+        if dep and dest:
+            op = r["Operators"][0]["OperatorName"]["Zh_tw"] if r.get("Operators") else "客運業者"
+            routes.append({
+                "route_id": r["RouteName"]["Zh_tw"],
+                "company": op,
+                "origin": dep,
+                "dest": dest,
+            })
+    return pd.DataFrame(routes)
+
+# 3. 針對符合起訖站的路線，抓取時刻表與票價
+@st.cache_data(ttl=3600, show_spinner="正在比對各家客運時刻與票價...")
+def fetch_route_details(token, route_id, company, origin, dest, weekday_idx):
+    headers = {"Authorization": f"Bearer {token}"}
+    results = []
+    weekday_cols = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    today_col = weekday_cols[weekday_idx]
+
+    # 取得票價
+    base_price, half_price = None, None
+    fare_url = f"https://transportdata.tw{route_id}?$format=JSON"
+    try:
+        fare_res = requests.get(fare_url, headers=headers, timeout=10).json()
+        for item in fare_res:
+            for od in item.get("ODFares", []):
+                if origin in od["OriginStop"]["StopName"]["Zh_tw"] and dest in od["DestinationStop"]["StopName"]["Zh_tw"]:
+                    for f in od.get("Fares", []):
+                        if f.get("FareClass") == 1 and base_price is None:
+                            base_price = int(f["Price"])
+                        elif f.get("FareClass") in [2, 3] and half_price is None:
+                            half_price = int(f["Price"])
+    except Exception:
+        pass
+
+    if base_price is None:
+        return []
+    if half_price is None:
+        half_price = int(round(base_price * 0.5))
+
+    # 取得班表
+    sch_url = f"https://transportdata.tw{route_id}?$format=JSON"
+    try:
+        sch_res = requests.get(sch_url, headers=headers, timeout=10).json()
+        for item in sch_res:
+            for tb in item.get("Timetables", []):
+                if tb.get("ServiceDay", {}).get(today_col, 1) == 1:
+                    stops = tb.get("StopTimes", [])
+                    if len(stops) >= 2:
+                        dep_t = stops[0].get("DepartureTime", "")[:5]
+                        arr_t = stops[-1].get("ArrivalTime", "")[:5]
+                        if dep_t and arr_t:
+                            results.append({
+                                "company": company, "route": route_id,
+                                "origin": origin, "dest": dest,
+                                "dep": dep_t, "arr": arr_t,
+                                "base_price": base_price, "half_price": half_price,
+                                "note": "TDX 官方表定班次"
+                            })
+            if not item.get("Timetables") and item.get("Frequencys"):
+                for fq in item["Frequencys"]:
+                    if fq.get("ServiceDay", {}).get(today_col, 1) == 1:
+                        st_t = fq.get("StartTime", "")[:5]
+                        ed_t = fq.get("EndTime", "")[:5]
+                        mins = fq.get("MinHeadwayMins", 20)
+                        if st_t:
+                            results.append({
+                                "company": company, "route": route_id,
+                                "origin": origin, "dest": dest,
+                                "dep": st_t, "arr": ed_t,
+                                "base_price": base_price, "half_price": half_price,
+                                "note": f"機動班距：約每 {mins} 分鐘一班（末班 {ed_t}）"
+                            })
+    except Exception:
+        pass
+    return results
+
+def calculate_price(row, passenger_type, is_weekend):
+    if "敬老" in passenger_type or "愛心" in passenger_type:
+        return row["half_price"]
+    elif "學生" in passenger_type:
         rate = 0.9 if is_weekend else 0.85
-        return int(round(base_price * rate))
-    else:  # 全票
-        return base_price
+        return int(round(row["base_price"] * rate))
+    return row["base_price"]
 
-# --- 網站標題與查詢條件區 ---
-st.title("🚌 全台客運票價與剩餘座位整合平台")
-st.caption("一次比較國光、統聯、和欣、葛瑪蘭、首都等客運即時票價與空位")
+# --- 主畫面介面 ---
+st.title("🚌 全台客運票價與時刻整合比價平台")
 
-df = load_bus_data()
-stations = sorted(list(set(df["origin"]).union(set(df["dest"]))))
+has_secrets = "TDX_CLIENT_ID" in st.secrets and "TDX_CLIENT_SECRET" in st.secrets
+
+if not has_secrets:
+    st.warning("⚠️ 尚未在 Streamlit Secrets 設定 TDX 金鑰，請先至 Streamlit 後台 Settings → Secrets 填入 TDX_CLIENT_ID 與 TDX_CLIENT_SECRET。")
+    st.stop()
+
+try:
+    token = get_tdx_token(st.secrets["TDX_CLIENT_ID"], st.secrets["TDX_CLIENT_SECRET"])
+    routes_df = fetch_intercity_routes(token)
+except Exception as e:
+    st.error(f"TDX 連線失敗，請檢查金鑰是否正確或已通過審核：{e}")
+    st.stop()
 
 with st.container(border=True):
     col1, col2, col3, col4 = st.columns(4)
     with col1:
-        origin = st.selectbox("出發點", stations, index=stations.index("台北轉運站"))
+        origin_kw = st.text_input("出發地關鍵字", value="台北")
     with col2:
-        dest = st.selectbox("目的地", stations, index=stations.index("台中朝馬"))
+        dest_kw = st.text_input("目的地關鍵字", value="台中")
     with col3:
         travel_date = st.date_input("搭乘日期", datetime.today())
     with col4:
         passenger_type = st.selectbox(
             "乘客特質 / 身分",
-            ["全票", "學生票 (需出示學生證)", "敬老票 (65歲以上)", "愛心票 (身心障礙及陪伴者)"]
+            ["全票", "學生票 (依業者折扣估算)", "敬老票 (65歲以上半價)", "愛心票 (身心障礙半價)"]
         )
 
     col_t1, col_t2, col_t3, col_sort = st.columns([1.2, 1, 1, 1.2])
     with col_t1:
         time_mode = st.radio("時間篩選基準", ["依出發時間", "依抵達時間"], horizontal=True)
     with col_t2:
-        start_time = st.time_input("最早時間", time(7, 0))
+        start_time = st.time_input("最早時間", time(6, 0))
     with col_t3:
-        end_time = st.time_input("最晚時間", time(22, 0))
+        end_time = st.time_input("最晚時間", time(23, 59))
     with col_sort:
         sort_by = st.selectbox("排序方式", ["票價由低到高", "出發時間由早到晚"])
 
-# --- 資料篩選與計算邏輯 ---
-if origin == dest:
-    st.warning("⚠️ 出發點與目的地不能相同，請重新選擇。")
+matched_routes = routes_df[
+    routes_df["origin"].str.contains(origin_kw, na=False) &
+    routes_df["dest"].str.contains(dest_kw, na=False)
+].drop_duplicates(subset=["route_id"])
+
+if matched_routes.empty:
+    st.info(f"🔍 找不到從「{origin_kw}」直達「{dest_kw}」的公路客運路線，請嘗試輸入縣市名稱（例如：台北、台中、台南、高雄、宜蘭）。")
 else:
-    is_weekend = travel_date.weekday() >= 5
-    filtered = df[(df["origin"] == origin) & (df["dest"] == dest)].copy()
-
-    # 時間篩選
-    target_col = "dep" if time_mode == "依出發時間" else "arr"
-    filtered["target_time_obj"] = pd.to_datetime(filtered[target_col], format="%H:%M").dt.time
-    filtered = filtered[(filtered["target_time_obj"] >= start_time) & (filtered["target_time_obj"] <= end_time)]
-
-    if filtered.empty:
-        st.info("🔍 找不到符合該時段與起訖站的班次，建議放寬時間範圍再試試。")
-    else:
-        # 計算該乘客特質的實際票價
-        filtered["final_price"] = filtered["base_price"].apply(
-            lambda p: calculate_price(p, passenger_type, is_weekend)
+    all_trips = []
+    for _, r in matched_routes.head(12).iterrows():
+        trips = fetch_route_details(
+            token, r["route_id"], r["company"], r["origin"], r["dest"], travel_date.weekday()
         )
+        all_trips.extend(trips)
 
-        # 找出「尚有座位」的班次中的最低票價
-        available_buses = filtered[filtered["seats"] > 0]
-        min_price = available_buses["final_price"].min() if not available_buses.empty else None
+    if not all_trips:
+        st.info("該路線目前無公開時刻表或票價資料，建議調整起訖站關鍵字。")
+    else:
+        res_df = pd.DataFrame(all_trips).drop_duplicates(subset=["company", "route", "dep"])
+        target_col = "dep" if time_mode == "依出發時間" else "arr"
+        res_df["t_obj"] = pd.to_datetime(res_df[target_col], format="%H:%M", errors="coerce").dt.time
+        res_df = res_df.dropna(subset=["t_obj"])
+        res_df = res_df[(res_df["t_obj"] >= start_time) & (res_df["t_obj"] <= end_time)]
 
-        # 排序
-        if sort_by == "票價由低到高":
-            filtered = filtered.sort_values(by=["final_price", "dep"])
+        if res_df.empty:
+            st.info("🔍 此時間區間內無班次，請放寬最早/最晚時間。")
         else:
-            filtered = filtered.sort_values(by=["dep"])
+            is_weekend = travel_date.weekday() >= 5
+            res_df["final_price"] = res_df.apply(lambda r: calculate_price(r, passenger_type, is_weekend), axis=1)
+            min_price = res_df["final_price"].min()
 
-        st.subheader(f"搜尋結果：共 {len(filtered)} 班次（{passenger_type}）")
-
-        # --- 逐筆渲染班次卡片 ---
-        for _, row in filtered.iterrows():
-            is_cheapest = (min_price is not None) and (row["final_price"] == min_price) and (row["seats"] > 0)
-            is_sold_out = row["seats"] == 0
-
-            # 最低價採用醒目琥珀黃/綠色邊框與底色標示
-            if is_cheapest:
-                card_bg = "#FFFBEB"
-                border_color = "#F59E0B"
-                badge_html = '<span style="background-color:#F59E0B; color:white; padding:3px 10px; border-radius:12px; font-weight:bold; font-size:13px;">🔥 全場最低價</span>'
-                price_color = "#D97706"
-            elif is_sold_out:
-                card_bg = "#F3F4F6"
-                border_color = "#D1D5DB"
-                badge_html = '<span style="background-color:#9CA3AF; color:white; padding:3px 10px; border-radius:12px; font-size:13px;">已無座位</span>'
-                price_color = "#6B7280"
+            if sort_by == "票價由低到高":
+                res_df = res_df.sort_values(by=["final_price", "dep"])
             else:
-                card_bg = "#FFFFFF"
-                border_color = "#E5E7EB"
-                badge_html = ""
-                price_color = "#111827"
+                res_df = res_df.sort_values(by=["dep"])
 
-            # 剩餘座位顏色提示
-            if row["seats"] == 0:
-                seat_text = "剩餘 0 張"
-                seat_color = "#9CA3AF"
-            elif row["seats"] <= 5:
-                seat_text = f"剩餘 {row['seats']} 張（即將客滿）"
-                seat_color = "#DC2626"
-            else:
-                seat_text = f"剩餘 {row['seats']} 張"
-                seat_color = "#059669"
+            st.subheader(f"找到 {len(res_df)} 筆真實班次（{passenger_type}）")
+            st.caption("💡 註：TDX 開放資料提供官方表定時刻與全/半票價；實際剩餘空位與網路促銷票請點擊右側按鈕至客運官網確認。")
 
-            card_html = f"""
-            <div style="background-color:{card_bg}; border: 2px solid {border_color}; border-radius: 12px; padding: 16px 20px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;">
-                <div style="min-width: 200px;">
-                    <div style="font-size: 18px; font-weight: bold; color: #1F2937;">
-                        {row['company']} <span style="font-size: 14px; color: #6B7280;">({row['route']} 路線)</span> {badge_html}
-                    </div>
-                    <div style="font-size: 13px; color: #6B7280; margin-top: 4px;">{row['note']}</div>
-                </div>
-                <div style="text-align: center; min-width: 180px;">
-                    <span style="font-size: 20px; font-weight: bold; color: #111827;">{row['dep']}</span>
-                    <span style="color: #9CA3AF; margin: 0 8px;">➔</span>
-                    <span style="font-size: 20px; font-weight: bold; color: #111827;">{row['arr']}</span>
-                    <div style="font-size: 12px; color: #6B7280;">{row['origin']} → {row['dest']}</div>
-                </div>
-                <div style="text-align: right; min-width: 150px;">
-                    <div style="font-size: 24px; font-weight: 800; color: {price_color};">NT$ {row['final_price']}</div>
-                    <div style="font-size: 14px; font-weight: bold; color: {seat_color};">{seat_text}</div>
-                </div>
-            </div>
-            """
-            st.markdown(card_html, unsafe_allow_html=True)
+            for _, row in res_df.iterrows():
+                is_cheapest = row["final_price"] == min_price
+                card_bg = "#FFFBEB" if is_cheapest else "#FFFFFF"
+                border_color = "#F59E0B" if is_cheapest else "#E5E7EB"
+                badge_html = '<span style="background-color:#F59E0B; color:white; padding:3px 10px; border-radius:12px; font-weight:bold; font-size:13px;">🔥 最低票價</span>' if is_cheapest else ""
+                price_color = "#D97706" if is_cheapest else "#111827"
+
+                booking_url = next((v for k, v in BOOKING_LINKS.items() if k in row["company"]), "https://taiwanbus.tw")
+
+                c1, c2 = st.columns([5, 1])
+                with c1:
+                    st.markdown(f"""
+                    <div style="background-color:{card_bg}; border: 2px solid {border_color}; border-radius: 12px; padding: 14px 18px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;">
+                        <div style="min-width: 200px;">
+                            <div style="font-size: 18px; font-weight: bold; color: #1F2937;">
+                                {row['company']} <span style="font-size: 14px; color: #6B7280;">({row['route']} 路線)</span> {badge_html}
+                            </div>
+                            <div style="font-size: 13px; color: #6B7280; margin-top: 4px;">{row['note']}</div>
+                        </div>
+                        <div style="text-align: center; min-width: 180px;">
+                            <span style="font-size: 20px; font-weight: bold; color: #111827;">{row['dep']}</span>
+                            <span style="color: #9CA3AF; margin: 0 8px;">➔</span>
