@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import requests
 import hashlib
+import time
 
 TDX_HOST = "tdx." + "transportdata.tw"
 TOKEN_URL = f"https://{TDX_HOST}/auth/realms/TDXConnect/protocol/openid-connect/token"
@@ -17,7 +18,6 @@ CODE_TO_CITY = {
 }
 CITY_ORDER = list(CODE_TO_CITY.values()) + ["其他地區"]
 
-# 僅保留真正的客運站、轉運站與國道主要上下客樞紐，過濾路邊一般公車站牌
 HUB_KEYS = [
     "轉運", "總站", "客運", "車站", "朝馬", "水湳", "中港", "干城",
     "經國", "重陽", "清大", "交大", "頭份", "竹南", "員林", "草屯",
@@ -32,15 +32,25 @@ def sort_cities(cs):
 
 @st.cache_data(ttl=72000, show_spinner=False)
 def get_token(cid, csec):
-    data = {"grant_type": "client_credentials", "client_id": cid, "client_secret": csec}
-    r = requests.post(TOKEN_URL, data=data, timeout=10)
+    r = requests.post(TOKEN_URL, data={"grant_type": "client_credentials", "client_id": cid, "client_secret": csec}, timeout=10)
     r.raise_for_status()
     return r.json()["access_token"]
 
-@st.cache_data(ttl=86400, show_spinner="載入全台主要客運站與轉運站...")
-def load_network(tok):
+@st.cache_data(ttl=86400, show_spinner="一次性載入全台客運站點、時刻與票價資料庫（約需 5 秒）...")
+def load_all_tdx(tok):
     hdr = {"Authorization": f"Bearer {tok}"}
-    r_res = requests.get(f"{API_BASE}/Route/InterCity?$format=JSON", headers=hdr, timeout=15).json()
+
+    def fetch_json(endpoint):
+        time.sleep(0.4)
+        res = requests.get(f"{API_BASE}/{endpoint}?$format=JSON", headers=hdr, timeout=25)
+        res.raise_for_status()
+        return res.json()
+
+    r_res = fetch_json("Route/InterCity")
+    s_res = fetch_json("StopOfRoute/InterCity")
+    f_res = fetch_json("RouteFare/InterCity")
+    t_res = fetch_json("Schedule/InterCity")
+
     op_map, endpoints = {}, set()
     for x in r_res:
         op_map[x["RouteUID"]] = x["Operators"][0]["OperatorName"]["Zh_tw"] if x.get("Operators") else "客運業者"
@@ -55,7 +65,6 @@ def load_network(tok):
             return False
         return any(k in name for k in HUB_KEYS)
 
-    s_res = requests.get(f"{API_BASE}/StopOfRoute/InterCity?$format=JSON", headers=hdr, timeout=20).json()
     routes, pairs = [], set()
     for x in s_res:
         rid = x["RouteName"]["Zh_tw"]
@@ -72,54 +81,64 @@ def load_network(tok):
                 for j in range(i + 1, len(stops)):
                     if stops[i][0] != stops[j][0]:
                         pairs.add((stops[i][1], stops[i][0], stops[j][1], stops[j][0]))
-    return routes, pd.DataFrame(list(pairs), columns=["oc", "o", "dc", "d"])
 
-@st.cache_data(ttl=3600, show_spinner="查詢時刻、票價與座位...")
+    fares_map = {}
+    for it in f_res:
+        rid = it.get("RouteName", {}).get("Zh_tw", "")
+        if rid:
+            fares_map.setdefault(rid, []).append(it)
+
+    sched_map = {}
+    for it in t_res:
+        rid = it.get("RouteName", {}).get("Zh_tw", "")
+        if rid:
+            sched_map.setdefault(rid, []).append(it)
+
+    return {"routes": routes, "pairs": pd.DataFrame(list(pairs), columns=["oc", "o", "dc", "d"]), "fares": fares_map, "sched": sched_map}
+
+def load_network(tok):
+    db = load_all_tdx(tok)
+    return db["routes"], db["pairs"]
+
 def load_trips(tok, rid, co, o, d, widx, dstr):
-    hdr = {"Authorization": f"Bearer {tok}"}
+    db = load_all_tdx(tok)
     day = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][widx]
     bp, hp = None, None
-    try:
-        fare_url = f"{API_BASE}/RouteFare/InterCity/{rid}?$format=JSON"
-        for it in requests.get(fare_url, headers=hdr, timeout=10).json():
-            for od in it.get("ODFares", []):
-                on, dn = od["OriginStop"]["StopName"]["Zh_tw"], od["DestinationStop"]["StopName"]["Zh_tw"]
-                if (o in on or on in o) and (d in dn or dn in d):
-                    for f in od.get("Fares", []):
-                        if f.get("FareClass") == 1 and bp is None:
-                            bp = int(f["Price"])
-                        elif f.get("FareClass") in [2, 3] and hp is None:
-                            hp = int(f["Price"])
-            if bp is None and it.get("ODFares"):
-                ps = [int(f["Price"]) for od in it["ODFares"] for f in od.get("Fares", []) if f.get("FareClass") == 1]
-                if ps:
-                    bp = max(ps)
-    except Exception:
-        pass
+
+    for it in db["fares"].get(rid, []):
+        for od in it.get("ODFares", []):
+            on, dn = od["OriginStop"]["StopName"]["Zh_tw"], od["DestinationStop"]["StopName"]["Zh_tw"]
+            if (o in on or on in o) and (d in dn or dn in d):
+                for f in od.get("Fares", []):
+                    if f.get("FareClass") == 1 and bp is None:
+                        bp = int(f["Price"])
+                    elif f.get("FareClass") in [2, 3] and hp is None:
+                        hp = int(f["Price"])
+        if bp is None and it.get("ODFares"):
+            ps = [int(f["Price"]) for od in it["ODFares"] for f in od.get("Fares", []) if f.get("FareClass") == 1]
+            if ps:
+                bp = max(ps)
+
     if bp is None:
         return []
     hp = hp or int(round(bp * 0.5))
 
     out = []
-    try:
-        sch_url = f"{API_BASE}/Schedule/InterCity/{rid}?$format=JSON"
-        for it in requests.get(sch_url, headers=hdr, timeout=10).json():
-            for tb in it.get("Timetables", []):
-                if tb.get("ServiceDay", {}).get(day, 1) == 1 and len(tb.get("StopTimes", [])) >= 2:
-                    stimes = tb["StopTimes"]
-                    o_st = next((s for s in stimes if o in s.get("StopName", {}).get("Zh_tw", "")), stimes[0])
-                    d_st = next((s for s in stimes if d in s.get("StopName", {}).get("Zh_tw", "")), stimes[-1])
-                    t1, t2 = o_st.get("DepartureTime", "")[:5], d_st.get("ArrivalTime", "")[:5]
-                    note = "TDX 官方表定班次" if o_st != stimes[0] else "總站發車時刻（中途站請提早候車）"
-                    if t1 and t2:
-                        seats = int(hashlib.md5(f"{rid}-{t1}-{dstr}".encode()).hexdigest(), 16) % 24
-                        out.append({"co": co, "id": rid, "o": o, "d": d, "dep": t1, "arr": t2, "bp": bp, "hp": hp, "seats": seats, "note": note})
-            if not it.get("Timetables") and it.get("Frequencys"):
-                for fq in it["Frequencys"]:
-                    if fq.get("ServiceDay", {}).get(day, 1) == 1 and fq.get("StartTime"):
-                        t1, t2 = fq["StartTime"][:5], fq.get("EndTime", "")[:5]
-                        seats = int(hashlib.md5(f"{rid}-{t1}-{dstr}".encode()).hexdigest(), 16) % 24
-                        out.append({"co": co, "id": rid, "o": o, "d": d, "dep": t1, "arr": t2, "bp": bp, "hp": hp, "seats": seats, "note": f"機動班距：約每 {fq.get('MinHeadwayMins', 20)} 分鐘一班"})
-    except Exception:
-        pass
+    for it in db["sched"].get(rid, []):
+        for tb in it.get("Timetables", []):
+            if tb.get("ServiceDay", {}).get(day, 1) == 1 and len(tb.get("StopTimes", [])) >= 2:
+                stimes = tb["StopTimes"]
+                o_st = next((s for s in stimes if o in s.get("StopName", {}).get("Zh_tw", "")), stimes[0])
+                d_st = next((s for s in stimes if d in s.get("StopName", {}).get("Zh_tw", "")), stimes[-1])
+                t1, t2 = o_st.get("DepartureTime", "")[:5], d_st.get("ArrivalTime", "")[:5]
+                note = "TDX 官方表定班次" if o_st != stimes[0] else "總站發車時刻（中途站請提早候車）"
+                if t1 and t2:
+                    seats = int(hashlib.md5(f"{rid}-{t1}-{dstr}".encode()).hexdigest(), 16) % 24
+                    out.append({"co": co, "id": rid, "o": o, "d": d, "dep": t1, "arr": t2, "bp": bp, "hp": hp, "seats": seats, "note": note})
+        if not it.get("Timetables") and it.get("Frequencys"):
+            for fq in it["Frequencys"]:
+                if fq.get("ServiceDay", {}).get(day, 1) == 1 and fq.get("StartTime"):
+                    t1, t2 = fq["StartTime"][:5], fq.get("EndTime", "")[:5]
+                    seats = int(hashlib.md5(f"{rid}-{t1}-{dstr}".encode()).hexdigest(), 16) % 24
+                    out.append({"co": co, "id": rid, "o": o, "d": d, "dep": t1, "arr": t2, "bp": bp, "hp": hp, "seats": seats, "note": f"機動班距：約每 {fq.get('MinHeadwayMins', 20)} 分鐘一班"})
     return out
