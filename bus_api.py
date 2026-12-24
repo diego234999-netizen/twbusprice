@@ -6,12 +6,22 @@ from urllib.parse import quote
 import requests
 import streamlit as st
 
+
+# =====================================
+# TDX API 設定
+# =====================================
+
 BASE = "https://tdx.transportdata.tw/api/basic/v2/Bus"
 
 TOKEN_URL = (
     "https://tdx.transportdata.tw/auth/realms/"
     "TDXConnect/protocol/openid-connect/token"
 )
+
+
+# =====================================
+# 全台縣市
+# =====================================
 
 CITIES = {
     "KEE": "基隆市",
@@ -39,114 +49,269 @@ CITIES = {
 }
 
 DAYS = [
-    "Monday", "Tuesday", "Wednesday",
-    "Thursday", "Friday", "Saturday", "Sunday"
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
 ]
+
+
+# =====================================
+# 已驗證售票站資料
+# =====================================
+#
+# 必須確認「客運業者 + 路線 + 站點」
+# 確實提供線上訂票或現場紙本購票。
+#
+# 格式：
+#
+# ("業者名稱", "RouteUID", "StopUID"): "online"
+#
+# 或：
+#
+# ("業者名稱", "RouteUID", "StopUID"): "counter"
+#
+# online  = 線上訂票
+# counter = 現場紙本購票
+#
+# RouteUID 與 StopUID 請使用 TDX 的真實代碼。
+#
+# 注意：
+# 以下預設為空，避免把未確認的站點
+# 錯誤標示成可以購票。
+#
+# 經過業者官網或售票資訊驗證後，
+# 再將資料加入此處。
+# =====================================
+
+VERIFIED_TICKETS = {
+
+}
+
+
+# =====================================
+# 客運公司官網
+# =====================================
+
+OPERATOR_LINKS = {
+    "國光": "https://order.kingbus.com.tw/",
+    "統聯": "https://www.ubus.com.tw/",
+    "和欣": "https://www.ebus.com.tw/",
+    "葛瑪蘭": "https://web.kamalan.com.tw/",
+    "首都": "https://www.capital-bus.com.tw/",
+    "臺北客運": "https://www.tpebus.com.tw/",
+    "日統": "https://www.solarbus.com.tw/",
+    "南投客運": "http://www.ntbus.com.tw/",
+    "全航客運": "http://www.chbus.com.tw/",
+    "員林客運": "http://www.ylbus.com.tw/",
+    "高雄客運": "https://www.ksbus.com.tw/",
+    "屏東客運": "http://www.ptbus.com.tw/",
+}
+
+DEFAULT_URL = "https://www.taiwanbus.tw/"
 
 
 class TDXError(RuntimeError):
     pass
 
 
+# =====================================
+# 文字處理
+# =====================================
+
 def zh(value):
+
     if isinstance(value, dict):
         return str(
-            value.get("Zh_tw") or value.get("En") or ""
+            value.get("Zh_tw")
+            or value.get("En")
+            or ""
         ).strip()
+
     return str(value or "").strip()
 
 
 def norm(value):
+
     return re.sub(
-        r"\s+", "",
+        r"\s+",
+        "",
         zh(value).replace("台", "臺")
     )
 
 
 def stop_name(obj):
+
     if not isinstance(obj, dict):
         return norm(obj)
+
     return norm(
-        obj.get("StopName") or obj.get("StageName")
+        obj.get("StopName")
+        or obj.get("StageName")
     )
 
 
-def stop_key(obj):
+def stop_uid(obj):
+
     if not isinstance(obj, dict):
         return ""
+
     return str(
-        obj.get("StopUID") or obj.get("StopID") or ""
+        obj.get("StopUID")
+        or obj.get("StopID")
+        or ""
     )
 
 
 def same_stop(a, b):
-    ak, bk = stop_key(a), stop_key(b)
 
-    if ak and bk:
-        return ak == bk
+    aid = stop_uid(a)
+    bid = stop_uid(b)
 
-    return bool(
-        stop_name(a) and stop_name(a) == stop_name(b)
+    if aid and bid:
+        return aid == bid
+
+    an = stop_name(a)
+    bn = stop_name(b)
+
+    return bool(an and an == bn)
+
+
+# =====================================
+# 售票方式判斷
+# =====================================
+
+def ticket_type(operator, route_uid, stop):
+
+    key = (
+        operator,
+        route_uid,
+        stop_uid(stop)
     )
 
+    return VERIFIED_TICKETS.get(key)
+
+
+def ticket_label(ticket):
+
+    if ticket == "online":
+        return "線上訂票"
+
+    if ticket == "counter":
+        return "現場紙本購票"
+
+    return "未確認"
+
+
+def operator_url(operator):
+
+    for name, url in OPERATOR_LINKS.items():
+
+        if name in operator:
+            return url
+
+    return DEFAULT_URL
+
+
+# =====================================
+# API 請求
+# =====================================
 
 def request_json(
-    url, token=None, params=None,
-    method="GET", data=None
+    url,
+    token=None,
+    params=None,
+    method="GET",
+    data=None
 ):
-    headers = (
-        {"Authorization": f"Bearer {token}"}
-        if token else {}
-    )
+
+    headers = {}
+
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
 
     for attempt in range(3):
+
         try:
+
             if method == "POST":
-                r = requests.post(
-                    url, data=data, timeout=20
+
+                response = requests.post(
+                    url,
+                    data=data,
+                    timeout=20
                 )
+
             else:
-                r = requests.get(
+
+                response = requests.get(
                     url,
                     headers=headers,
                     params=params,
                     timeout=30
                 )
 
-            if r.status_code in (
+            if response.status_code in [
                 429, 500, 502, 503, 504
-            ) and attempt < 2:
-                time.sleep(1.5 * (attempt + 1))
-                continue
+            ]:
 
-            if r.status_code == 429:
+                if attempt < 2:
+                    time.sleep(
+                        1.5 * (attempt + 1)
+                    )
+                    continue
+
+            if response.status_code == 429:
+
                 raise TDXError(
                     "TDX API 已達流量限制，請稍後重試。"
                 )
 
-            r.raise_for_status()
-            result = r.json()
+            response.raise_for_status()
 
-            if not isinstance(result, (list, dict)):
-                raise TDXError("TDX 回傳格式異常。")
+            result = response.json()
+
+            if not isinstance(
+                result,
+                (list, dict)
+            ):
+                raise TDXError(
+                    "TDX 回傳格式異常。"
+                )
 
             return result
 
         except (
-            requests.RequestException, ValueError
+            requests.RequestException,
+            ValueError
         ) as exc:
+
             if attempt == 2:
+
                 raise TDXError(
                     f"TDX 連線失敗：{exc}"
                 ) from exc
 
             time.sleep(attempt + 1)
 
-    raise TDXError("TDX 暫時無法使用。")
+    raise TDXError(
+        "TDX 暫時無法使用。"
+    )
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+# =====================================
+# Token
+# =====================================
+
+@st.cache_data(
+    ttl=300,
+    show_spinner=False
+)
 def get_token(client_id, client_secret):
+
     data = request_json(
         TOKEN_URL,
         method="POST",
@@ -157,18 +322,27 @@ def get_token(client_id, client_secret):
         }
     )
 
-    if "access_token" not in data:
+    token = data.get("access_token")
+
+    if not token:
+
         raise TDXError(
             "TDX 未回傳 Access Token。"
         )
 
-    return data["access_token"]
+    return token
 
+
+# =====================================
+# 分頁取得完整資料
+# =====================================
 
 def paged(endpoint, token, select=None):
-    all_rows = []
+
+    results = []
 
     for skip in range(0, 100000, 1000):
+
         params = {
             "$format": "JSON",
             "$top": 1000,
@@ -185,27 +359,34 @@ def paged(endpoint, token, select=None):
         )
 
         if not isinstance(rows, list):
+
             raise TDXError(
-                "TDX 清單格式不符預期。"
+                "TDX 清單格式不正確。"
             )
 
-        all_rows.extend(rows)
+        results.extend(rows)
 
         if len(rows) < 1000:
-            return all_rows
+            return results
 
     raise TDXError(
-        "TDX 資料超過安全分頁上限。"
+        "TDX 資料超過分頁安全上限。"
     )
 
+
+# =====================================
+# 建立全台售票站路線索引
+# =====================================
 
 @st.cache_data(
     ttl=12 * 3600,
     show_spinner=False
 )
 def build_db(client_id, client_secret):
+
     token = get_token(
-        client_id, client_secret
+        client_id,
+        client_secret
     )
 
     routes = paged(
@@ -214,147 +395,206 @@ def build_db(client_id, client_secret):
         "RouteUID,RouteID,RouteName,Operators"
     )
 
-    operator = {}
+    operators = {}
 
-    for r in routes:
-        ops = r.get("Operators") or [{}]
-        operator[r.get("RouteUID")] = (
-            zh(ops[0].get("OperatorName"))
+    for route in routes:
+
+        uid = route.get("RouteUID")
+
+        op_list = (
+            route.get("Operators")
+            or [{}]
+        )
+
+        operators[uid] = (
+            zh(
+                op_list[0].get("OperatorName")
+            )
             or "未標示業者"
         )
 
     records = paged(
         "StopOfRoute/InterCity",
         token,
-        "RouteUID,RouteID,RouteName,"
-        "SubRouteUID,Direction,Stops"
+        (
+            "RouteUID,RouteID,RouteName,"
+            "SubRouteUID,Direction,Stops"
+        )
     )
 
     od = defaultdict(list)
-    origin_stations = defaultdict(set)
+    origins = defaultdict(set)
 
-    for rec in records:
-        uid = rec.get("RouteUID")
+    for record in records:
 
-        rid = (
-            rec.get("RouteID")
-            or zh(rec.get("RouteName"))
+        uid = record.get("RouteUID")
+
+        operator = operators.get(
+            uid,
+            "未標示業者"
+        )
+
+        route_id = str(
+            record.get("RouteID")
+            or zh(record.get("RouteName"))
         )
 
         route_name = (
-            zh(rec.get("RouteName"))
-            or str(rid)
+            zh(record.get("RouteName"))
+            or route_id
         )
 
-        stops = rec.get("Stops") or []
+        stops = record.get("Stops") or []
 
-        for i, a in enumerate(stops):
-            oc = CITIES.get(
-                a.get("LocationCityCode")
+        # 只保留已驗證售票站
+        valid_stops = []
+
+        for index, stop in enumerate(stops):
+
+            city = CITIES.get(
+                stop.get("LocationCityCode")
             )
-            an = stop_name(a)
 
-            if (
-                not oc
-                or not an
-                or a.get("StopBoarding") == 2
-            ):
+            name = stop_name(stop)
+
+            method = ticket_type(
+                operator,
+                uid,
+                stop
+            )
+
+            if not city or not name:
                 continue
 
-            for b in stops[i + 1:]:
-                dc = CITIES.get(
-                    b.get("LocationCityCode")
-                )
-                bn = stop_name(b)
+            if not method:
+                continue
 
-                if (
-                    not dc
-                    or not bn
-                    or oc == dc
-                    or (
-                        a.get("StopUID")
-                        and a.get("StopUID")
-                        == b.get("StopUID")
-                    )
-                    or b.get("StopBoarding") == 1
-                ):
+            valid_stops.append({
+                "index": index,
+                "city": city,
+                "name": name,
+                "stop": stop,
+                "ticket": method
+            })
+
+        # 建立可購票的起訖站組合
+        for i, origin in enumerate(valid_stops):
+
+            origin_stop = origin["stop"]
+
+            # 2：僅下車
+            if origin_stop.get("StopBoarding") == 2:
+                continue
+
+            for destination in valid_stops[i + 1:]:
+
+                dest_stop = destination["stop"]
+
+                # 1：僅上車
+                if dest_stop.get("StopBoarding") == 1:
                     continue
 
-                key = (oc, an, dc, bn)
+                if origin["city"] == destination["city"]:
+                    continue
+
+                key = (
+                    origin["city"],
+                    origin["name"],
+                    destination["city"],
+                    destination["name"]
+                )
 
                 od[key].append({
                     "uid": uid,
-                    "rid": str(rid),
+                    "rid": route_id,
                     "route": route_name,
-                    "operator": operator.get(
-                        uid, "未標示業者"
-                    ),
-                    "origin": a,
-                    "destination": b,
-                    "subuid": rec.get("SubRouteUID"),
-                    "direction": rec.get("Direction")
+                    "operator": operator,
+                    "origin": origin_stop,
+                    "destination": dest_stop,
+                    "origin_ticket": origin["ticket"],
+                    "destination_ticket": destination["ticket"],
+                    "subuid": record.get("SubRouteUID"),
+                    "direction": record.get("Direction")
                 })
 
-                origin_stations[oc].add(an)
+                origins[origin["city"]].add(
+                    origin["name"]
+                )
 
     return {
         "od": dict(od),
         "origins": {
-            k: sorted(v)
-            for k, v in origin_stations.items()
+            city: sorted(stations)
+            for city, stations in origins.items()
         }
     }
 
+
+# =====================================
+# 取得票價與時刻表
+# =====================================
 
 @st.cache_data(
     ttl=6 * 3600,
     show_spinner=False
 )
 def route_detail(
-    client_id, client_secret,
-    rid, route_name
+    client_id,
+    client_secret,
+    route_name
 ):
+
     token = get_token(
-        client_id, client_secret
+        client_id,
+        client_secret
     )
 
-    name = quote(route_name, safe="")
+    name = quote(
+        route_name,
+        safe=""
+    )
 
-    fare = request_json(
+    fares = request_json(
         f"{BASE}/RouteFare/InterCity/{name}",
         token,
         {"$format": "JSON"}
     )
 
-    schedule = request_json(
+    schedules = request_json(
         f"{BASE}/Schedule/InterCity/{name}",
         token,
         {"$format": "JSON"}
     )
 
-    if (
-        not isinstance(fare, list)
-        or not isinstance(schedule, list)
-    ):
-        raise TDXError(
-            "票價或班表格式異常。"
-        )
+    if not isinstance(fares, list):
+        raise TDXError("票價資料格式異常。")
 
-    return fare, schedule
+    if not isinstance(schedules, list):
+        raise TDXError("班表資料格式異常。")
+
+    return fares, schedules
 
 
 def nodes(record):
+
     yield record
 
     for sub in record.get("SubRoutes") or []:
+
         if isinstance(sub, dict):
             yield sub
 
 
+# =====================================
+# 站間全票價格
+# =====================================
+
 def price_for(fares, entry):
-    candidates = []
+
+    prices = []
 
     for item in fares:
+
         if (
             item.get("RouteUID")
             and item["RouteUID"] != entry["uid"]
@@ -362,6 +602,7 @@ def price_for(fares, entry):
             continue
 
         for node in nodes(item):
+
             if (
                 entry.get("subuid")
                 and node.get("SubRouteUID")
@@ -376,39 +617,47 @@ def price_for(fares, entry):
             )
 
             for row in rows:
+
                 origin = (
                     row.get("OriginStop")
                     or row.get("OriginStage")
                     or {}
                 )
 
-                dest = (
+                destination = (
                     row.get("DestinationStop")
                     or row.get("DestinationStage")
                     or {}
                 )
 
-                if not (
-                    same_stop(
-                        origin, entry["origin"]
-                    )
-                    and same_stop(
-                        dest, entry["destination"]
-                    )
+                if not same_stop(
+                    origin,
+                    entry["origin"]
                 ):
                     continue
 
-                for f in row.get("Fares") or []:
+                if not same_stop(
+                    destination,
+                    entry["destination"]
+                ):
+                    continue
+
+                for fare in row.get("Fares") or []:
+
+                    # 一般全票類別
                     if str(
-                        f.get("FareClass")
+                        fare.get("FareClass")
                     ) != "1":
                         continue
 
                     try:
-                        price = float(f["Price"])
+
+                        price = float(
+                            fare["Price"]
+                        )
 
                         if price > 0:
-                            candidates.append(
+                            prices.append(
                                 round(price)
                             )
 
@@ -417,33 +666,47 @@ def price_for(fares, entry):
                         ValueError,
                         KeyError
                     ):
-                        pass
+                        continue
 
-    return (
-        min(candidates)
-        if candidates else None
-    )
+    if not prices:
+        return None
 
+    return min(prices)
+
+
+# =====================================
+# 時間處理
+# =====================================
 
 def clock(value):
-    s = str(value or "")[:5]
+
+    value = str(value or "")[:5]
 
     if not re.fullmatch(
         r"(?:[01]\d|2[0-3]):[0-5]\d",
-        s
+        value
     ):
         return None
 
-    return s
+    return value
 
+
+# =====================================
+# 查詢班次
+# =====================================
 
 def schedule_trips(
-    schedules, entry, weekday
+    schedules,
+    entry,
+    weekday
 ):
+
     day = DAYS[weekday]
+
     results = []
 
     for item in schedules:
+
         if (
             item.get("RouteUID")
             and item["RouteUID"] != entry["uid"]
@@ -451,6 +714,7 @@ def schedule_trips(
             continue
 
         for node in nodes(item):
+
             if (
                 entry.get("subuid")
                 and node.get("SubRouteUID")
@@ -467,9 +731,10 @@ def schedule_trips(
             ):
                 continue
 
-            for table in (
-                node.get("Timetables") or []
-            ):
+            tables = node.get("Timetables") or []
+
+            for table in tables:
+
                 service = (
                     table.get("ServiceDay")
                     or node.get("ServiceDay")
@@ -481,29 +746,33 @@ def schedule_trips(
                     continue
 
                 times = (
-                    table.get("StopTimes") or []
+                    table.get("StopTimes")
+                    or []
                 )
 
-                oi = next(
+                origin_index = next(
                     (
-                        i for i, s
-                        in enumerate(times)
+                        i
+                        for i, stop in enumerate(times)
                         if same_stop(
-                            s, entry["origin"]
+                            stop,
+                            entry["origin"]
                         )
                     ),
                     None
                 )
 
-                di = next(
+                if origin_index is None:
+                    continue
+
+                dest_index = next(
                     (
-                        i for i, s
-                        in enumerate(times)
+                        i
+                        for i, stop in enumerate(times)
                         if (
-                            oi is not None
-                            and i > oi
+                            i > origin_index
                             and same_stop(
-                                s,
+                                stop,
                                 entry["destination"]
                             )
                         )
@@ -511,54 +780,72 @@ def schedule_trips(
                     None
                 )
 
-                if oi is None or di is None:
+                if dest_index is None:
                     continue
 
+                origin_stop = times[origin_index]
+                dest_stop = times[dest_index]
+
                 dep = clock(
-                    times[oi].get("DepartureTime")
-                    or times[oi].get("ArrivalTime")
+                    origin_stop.get("DepartureTime")
+                    or origin_stop.get("ArrivalTime")
                 )
 
                 arr = clock(
-                    times[di].get("ArrivalTime")
-                    or times[di].get("DepartureTime")
+                    dest_stop.get("ArrivalTime")
+                    or dest_stop.get("DepartureTime")
                 )
 
-                if dep:
-                    results.append({
-                        "dep": dep,
-                        "arr": arr
-                    })
+                if not dep:
+                    continue
+
+                results.append({
+                    "dep": dep,
+                    "arr": arr
+                })
 
     return results
 
 
+# =====================================
+# 客運比價主函式
+# =====================================
+
 def query_trips(
-    client_id, client_secret,
-    db, origin_city, origin,
-    dest_city, dest, weekday
+    client_id,
+    client_secret,
+    db,
+    origin_city,
+    origin,
+    destination_city,
+    destination,
+    weekday
 ):
+
+    key = (
+        origin_city,
+        origin,
+        destination_city,
+        destination
+    )
+
     entries = db["od"].get(
-        (
-            origin_city,
-            origin,
-            dest_city,
-            dest
-        ),
+        key,
         []
     )
 
-    seen = set()
-    output = []
+    results = []
     errors = []
+    seen = set()
 
     for entry in entries:
+
         identity = (
             entry["uid"],
             entry.get("subuid"),
             entry.get("direction"),
-            stop_key(entry["origin"]) or origin,
-            stop_key(entry["destination"]) or dest
+            stop_uid(entry["origin"]),
+            stop_uid(entry["destination"])
         )
 
         if identity in seen:
@@ -567,19 +854,21 @@ def query_trips(
         seen.add(identity)
 
         try:
+
             fares, schedules = route_detail(
                 client_id,
                 client_secret,
-                entry["rid"],
                 entry["route"]
             )
 
         except TDXError as exc:
+
             errors.append(str(exc))
             continue
 
         price = price_for(
-            fares, entry
+            fares,
+            entry
         )
 
         if price is None:
@@ -591,15 +880,20 @@ def query_trips(
             weekday
         )
 
-        for t in trips:
-            output.append({
+        for trip in trips:
+
+            results.append({
                 "co": entry["operator"],
                 "id": entry["route"],
                 "o": origin,
-                "d": dest,
-                "dep": t["dep"],
-                "arr": t["arr"],
-                "price": price
+                "d": destination,
+                "dep": trip["dep"],
+                "arr": trip["arr"],
+                "price": price,
+                "ticket": entry["origin_ticket"],
+                "url": operator_url(
+                    entry["operator"]
+                )
             })
 
-    return output, errors
+    return results, errors
