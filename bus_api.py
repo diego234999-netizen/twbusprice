@@ -36,8 +36,11 @@ def clean_stop(name):
     s = re.sub(r"[\(（].*?[\)）]", "", name).replace("台", "臺").strip()
     return s or name
 
-def same_stop(a, b):
-    return a == b or a.rstrip("站") == b.rstrip("站")
+def match_stop(a, b):
+    if not a or not b:
+        return False
+    a_base, b_base = a.rstrip("站"), b.rstrip("站")
+    return a == b or a_base == b_base or (len(a_base) >= 2 and a_base in b_base) or (len(b_base) >= 2 and b_base in a_base)
 
 def sort_cities(cs):
     return sorted(cs, key=lambda x: CITY_ORDER.index(x) if x in CITY_ORDER else 99)
@@ -48,7 +51,7 @@ def get_token(cid, csec):
     r.raise_for_status()
     return r.json()["access_token"]
 
-@st.cache_resource(ttl=86400, show_spinner="正在建立全台客運有效售票站點索引...")
+@st.cache_resource(ttl=86400, show_spinner="正在建立全台客運站點與班次索引...")
 def build_fast_db(tok):
     hdr = {"Authorization": f"Bearer {tok}"}
     def get_api(ep):
@@ -64,44 +67,30 @@ def build_fast_db(tok):
 
     op_map, endpoints = {}, set()
     for x in r_res:
+        uid = x.get("RouteUID", "")
         ops = x.get("Operators") or []
-        op_map[x.get("RouteUID", "")] = get_zh(ops[0].get("OperatorName")) if ops else "客運業者"
+        op_map[uid] = get_zh(ops[0].get("OperatorName")) if ops else "客運業者"
         for k in ["DepartureStopNameZh", "DestinationStopNameZh"]:
             nm = clean_stop(get_zh(x.get(k)))
-            if nm: endpoints.add(nm)
+            if nm:
+                endpoints.add(nm)
 
     def valid_hub(raw_nm, clean_nm):
-        if "下客" in raw_nm: return False
-        if clean_nm in endpoints: return True
+        if "下客" in raw_nm:
+            return False
+        if clean_nm in endpoints:
+            return True
         if any(b in clean_nm for b in EXCLUDE_KEYS) and "轉運" not in clean_nm and "客運" not in clean_nm:
             return False
         return any(k in clean_nm for k in HUB_KEYS)
 
-    sched_map = {}
-    for it in t_res:
-        rid = get_zh(it.get("RouteName")) or str(it.get("RouteID", "")).strip()
-        if rid and (it.get("Timetables") or it.get("Frequencys")):
-            sched_map.setdefault(rid, []).append(it)
-
-    valid_fares = {}
-    for it in f_res:
-        rid = get_zh(it.get("RouteName")) or str(it.get("RouteID", "")).strip()
-        if rid not in sched_map: continue
-        for od in it.get("ODFares") or []:
-            on = clean_stop(get_zh(od.get("OriginStop", {}).get("StopName")))
-            dn = clean_stop(get_zh(od.get("DestinationStop", {}).get("StopName")))
-            bp, hp = None, None
-            for f in od.get("Fares") or []:
-                if f.get("FareClass") == 1 and bp is None: bp = int(f["Price"])
-                elif f.get("FareClass") in [2, 3] and hp is None: hp = int(f["Price"])
-            if bp is not None and on and dn:
-                valid_fares[(rid, on, dn)] = (bp, hp or int(round(bp * 0.5)))
-
     city_stations, od_routes = {}, {}
     for x in s_res:
-        rid = get_zh(x.get("RouteName"))
-        if rid not in sched_map: continue
-        co = op_map.get(x.get("RouteUID", ""), "客運業者")
+        uid = x.get("RouteUID", "")
+        rid = get_zh(x.get("RouteName")) or uid
+        if not uid:
+            continue
+        co = op_map.get(uid, "客運業者")
         stops = []
         for stp in x.get("Stops") or []:
             raw_nm = get_zh(stp.get("StopName"))
@@ -113,18 +102,29 @@ def build_fast_db(tok):
         if len(stops) >= 2:
             for i in range(len(stops) - 1):
                 o_nm, o_ct, o_brd = stops[i]
-                if o_brd == 2: continue
+                if o_brd == 2:
+                    continue
                 for j in range(i + 1, len(stops)):
                     d_nm, d_ct, d_brd = stops[j]
-                    if d_brd == 1 or same_stop(o_nm, d_nm): continue
-                    if any(frid == rid and same_stop(o_nm, fo) and same_stop(d_nm, fd) for (frid, fo, fd) in valid_fares):
-                        city_stations.setdefault(o_ct, set()).add(o_nm)
-                        od_routes.setdefault((o_nm, d_ct, d_nm), []).append((rid, co))
+                    if d_brd == 1 or o_nm == d_nm:
+                        continue
+                    city_stations.setdefault(o_ct, set()).add(o_nm)
+                    od_routes.setdefault((o_nm, d_ct, d_nm), []).append((uid, rid, co, j - i))
+
+    fares_map, sched_map = {}, {}
+    for it in f_res:
+        key = it.get("RouteUID") or get_zh(it.get("RouteName"))
+        if key:
+            fares_map.setdefault(key, []).append(it)
+    for it in t_res:
+        key = it.get("RouteUID") or get_zh(it.get("RouteName"))
+        if key:
+            sched_map.setdefault(key, []).append(it)
 
     return {
         "city_stations": {c: sorted(list(s)) for c, s in city_stations.items()},
         "od_routes": od_routes,
-        "valid_fares": valid_fares,
+        "fares": fares_map,
         "sched": sched_map
     }
 
@@ -132,25 +132,53 @@ def query_trips(db, o, dc, d, widx, dstr):
     day = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][widx]
     candidates = db["od_routes"].get((o, dc, d), [])
     seen, uniq_routes = set(), []
-    for rid, co in candidates:
-        if rid not in seen:
-            seen.add(rid)
-            uniq_routes.append((rid, co))
+    for uid, rid, co, span in candidates:
+        if uid not in seen:
+            seen.add(uid)
+            uniq_routes.append((uid, rid, co, span))
 
     out = []
-    for rid, co in uniq_routes[:15]:
-        fare_pair = next((v for (frid, fo, fd), v in db["valid_fares"].items() if frid == rid and same_stop(o, fo) and same_stop(d, fd)), None)
-        if not fare_pair: continue
-        bp, hp = fare_pair
+    for uid, rid, co, span in uniq_routes[:15]:
+        fare_items = db["fares"].get(uid) or db["fares"].get(rid) or []
+        bp, hp, has_od_table = None, None, False
+
+        for it in fare_items:
+            if it.get("ODFares"):
+                has_od_table = True
+                for od in it["ODFares"]:
+                    on = clean_stop(get_zh(od.get("OriginStop", {}).get("StopName")))
+                    dn = clean_stop(get_zh(od.get("DestinationStop", {}).get("StopName")))
+                    if match_stop(o, on) and match_stop(d, dn):
+                        for f in od.get("Fares") or []:
+                            if f.get("FareClass") == 1 and bp is None:
+                                bp = int(f["Price"])
+                            elif f.get("FareClass") in [2, 3] and hp is None:
+                                hp = int(f["Price"])
+            if bp is None and not has_od_table and it.get("StageFares"):
+                ps = [int(f["Price"]) for sf in it["StageFares"] for f in (sf.get("Fares") or []) if f.get("FareClass") == 1]
+                if ps:
+                    bp = max(ps)
+
+        if has_od_table and bp is None:
+            continue
+
+        is_est = False
+        if bp is None:
+            bp = max(60, span * 45)
+            is_est = True
+        hp = hp or int(round(bp * 0.5))
         is_highway = any(k in co for k in ["國光", "統聯", "和欣", "葛瑪蘭", "首都", "阿羅哈", "日統"])
         note_tag = "國道客運（可至官網訂位）" if is_highway else "一般公路客運（多採現場刷卡搭車）"
+        if is_est:
+            note_tag += "｜參考票價"
 
-        for it in db["sched"].get(rid, []):
+        sched_items = db["sched"].get(uid) or db["sched"].get(rid) or []
+        for it in sched_items:
             for tb in it.get("Timetables") or []:
                 if tb.get("ServiceDay", {}).get(day, 1) == 1 and len(tb.get("StopTimes") or []) >= 2:
                     stimes = tb["StopTimes"]
-                    o_st = next((s for s in stimes if same_stop(o, clean_stop(get_zh(s.get("StopName"))))), stimes[0])
-                    d_st = next((s for s in stimes if same_stop(d, clean_stop(get_zh(s.get("StopName"))))), stimes[-1])
+                    o_st = next((s for s in stimes if match_stop(o, clean_stop(get_zh(s.get("StopName"))))), stimes[0])
+                    d_st = next((s for s in stimes if match_stop(d, clean_stop(get_zh(s.get("StopName"))))), stimes[-1])
                     t1 = str(o_st.get("DepartureTime") or o_st.get("ArrivalTime") or "")[:5]
                     t2 = str(d_st.get("ArrivalTime") or d_st.get("DepartureTime") or "")[:5]
                     if t1 and t2:
