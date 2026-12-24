@@ -84,7 +84,12 @@ if "q" in st.session_state:
     q = st.session_state["q"]
     st.divider()
     st.subheader(f"查詢結果｜{q['oc']}（{q['os']}）至 {q['dc']}（{q['ds']}）")
-    trips = api.query_trips(db, q["os"], q["dc"], q["ds"], q["d"].weekday(), str(q["d"]))
+    try:
+        trips = api.query_trips(tok, db, q["os"], q["dc"], q["ds"], q["d"].weekday(), str(q["d"]))
+    except Exception:
+        st.warning("查詢頻率已達 TDX 免費會員上限，請稍候一分鐘後再點擊「查詢班次」。")
+        st.stop()
+
     if not trips:
         st.info("查無符合此起訖站之網路訂票長途班次，請調整起訖站點後重新查詢。")
     else:
@@ -103,14 +108,13 @@ if "q" in st.session_state:
 else:
     st.divider()
     st.subheader("即時長途班次與餘票概況")
-    today, now_str, feat = datetime.today(), datetime.now().strftime("%H:%M"), []
-    for (o_nm, d_ct, d_nm) in od_routes.keys():
-        if ("臺北轉運站" in o_nm and d_ct in ["臺中市", "宜蘭縣", "臺南市"]) or ("朝馬" in o_nm and d_ct in ["臺北市", "高雄市"]):
-            tl = api.query_trips(db, o_nm, d_ct, d_nm, today.weekday(), str(today.date()))
-            up = [t for t in tl if t["seats"] > 0 and t["dep"] >= now_str] or [t for t in tl if t["seats"] > 0]
-            feat.extend(up[:2])
-            if len(feat) >= 8: break
-    if feat:
-        show_cards(pd.DataFrame(feat).drop_duplicates(subset=["co", "id", "dep"]).head(6), "全票", today.weekday() >= 5)
-    else:
+    today, now_str = datetime.today(), datetime.now().strftime("%H:%M")
+    try:
+        tl = api.query_trips(tok, db, "臺北轉運站", "臺中市", "朝馬", today.weekday(), str(today.date()))
+        up = [t for t in tl if t["seats"] > 0 and t["dep"] >= now_str] or [t for t in tl if t["seats"] > 0]
+        if up:
+            show_cards(pd.DataFrame(up).drop_duplicates(subset=["co", "id", "dep"]).head(6), "全票", today.weekday() >= 5)
+        else:
+            st.info("請於上方設定起訖站點與搭乘條件後，點擊「查詢班次」檢視比價結果。")
+    except Exception:
         st.info("請於上方設定起訖站點與搭乘條件後，點擊「查詢班次」檢視比價結果。")
