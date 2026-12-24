@@ -19,7 +19,6 @@ BOOKING_LINKS = {
 }
 DEFAULT_BUS_URL = "https://www." + "taiwanbus.tw/"
 
-# 台灣各縣市與主要轉運站關鍵字對照表（依地理順序排列）
 CITY_RULES = [
     ("基隆市", ["基隆"]),
     ("臺北市", ["臺北", "台北", "市府", "南港", "圓山", "松山", "景美", "公館", "內湖", "士林", "劍潭", "北投", "萬華"]),
@@ -51,11 +50,9 @@ def infer_city(station_name):
 def sort_cities(city_list):
     return sorted(city_list, key=lambda c: CITY_ORDER.index(c) if c in CITY_ORDER else 99)
 
-# 產生穩定模擬剩餘座位數（註：TDX 開放資料無即時售票庫存，此處依班次產生預估餘票供展示）
 def get_estimated_seats(route_id, dep_time, date_str):
     seed = f"{route_id}-{dep_time}-{date_str}".encode("utf-8")
-    val = int(hashlib.md5(seed).hexdigest(), 16) % 24
-    return val  # 0 ~ 23 張
+    return int(hashlib.md5(seed).hexdigest(), 16) % 24
 
 @st.cache_data(ttl=72000, show_spinner=False)
 def get_tdx_token(client_id, client_secret):
@@ -212,8 +209,11 @@ def render_trip_cards(df_trips, passenger_type, is_weekend):
                 st.write("")
                 st.link_button("前往訂票", booking_url, use_container_width=True)
 
-# --- 主畫面 ---
 st.title("🚌 全台客運票價與剩餘座位整合平台")
 
 has_secrets = "TDX_CLIENT_ID" in st.secrets and "TDX_CLIENT_SECRET" in st.secrets
 if not has_secrets:
+    st.warning("⚠️ 尚未設定 TDX 金鑰，請至 Streamlit Settings → Secrets 填入 TDX_CLIENT_ID 與 TDX_CLIENT_SECRET。")
+    st.stop()
+
+try:
