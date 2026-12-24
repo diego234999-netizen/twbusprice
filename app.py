@@ -3,7 +3,7 @@ import pandas as pd
 from datetime import datetime, time
 import bus_api as api
 
-st.set_page_config(page_title="全台客運票價與座位整合查詢系統", layout="wide")
+st.set_page_config(page_title="全台客運票價與時刻整合查詢系統", layout="wide")
 
 LINKS = {
     "國光": "https://order." + "kingbus.com.tw/",
@@ -21,32 +21,33 @@ LINKS = {
     "東台灣客運": "https://www." + "ettbus.com.tw/",
 }
 DEF_URL = "https://www." + "taiwanbus.tw/"
+NOTICE = "資料說明：本系統串接交通部 TDX 開放平臺（票價為法定核定上限參考價，中途站時刻採站序比例推算）；實際優惠促銷價、發車時刻及即時剩餘座位，一律以各客運公司官網為準。"
 
 def show_cards(df, ptype, is_wk):
     df = df.copy()
     df["price"] = df.apply(lambda r: r["hp"] if ("敬老" in ptype or "愛心" in ptype) else (int(round(r["bp"] * (0.9 if is_wk else 0.85))) if "學生" in ptype else r["bp"]), axis=1)
-    av = df[df["seats"] > 0]
-    min_p = av["price"].min() if not av.empty else None
+    min_p = df["price"].min() if not df.empty else None
     for _, r in df.iterrows():
-        low = (min_p is not None) and (r["price"] == min_p) and (r["seats"] > 0)
+        low = (min_p is not None) and (r["price"] == min_p)
         url = next((v for k, v in LINKS.items() if k in r["co"]), DEF_URL)
-        btn_label = "前往官網訂票" if r.get("online", True) else "前往官網查詢"
+        online = r.get("online", True)
+        btn_label = "前往官網訂票" if online else "前往官網查詢"
         with st.container(border=True):
-            c1, c2, c3, c4, c5 = st.columns([2.4, 1.8, 1.3, 1.3, 1.2])
+            c1, c2, c3, c4, c5 = st.columns([2.5, 1.7, 1.3, 1.4, 1.2])
             c1.markdown(f"#### :orange[{r['co']}]（{r['id']}）" if low else f"#### {r['co']}（{r['id']}）")
             if low:
-                c1.markdown(":orange-background[**最低票價**]")
+                c1.markdown(":orange-background[**最低參考票價**]")
             c1.caption(r["note"])
             c2.markdown(f"#### {r['dep']} - {r['arr']}")
             c2.caption(f"{r['o']} 至 {r['d']}")
             c3.markdown(f"#### :orange[NT$ {r['price']}]" if low else f"#### NT$ {r['price']}")
-            c3.caption(ptype.split("（")[0])
-            c4.markdown("#### :gray[餘票 0 張]" if r["seats"] == 0 else (f"#### :red[餘票 {r['seats']} 張]" if r["seats"] <= 5 else f"#### :green[餘票 {r['seats']} 張]"))
-            c4.caption("已售罄" if r["seats"] == 0 else ("即將售罄" if r["seats"] <= 5 else "餘票充足"))
+            c3.caption(f"{ptype.split('（')[0]}｜核定上限")
+            c4.markdown("#### :green[開放官網劃位]" if online else "#### :gray[現場購票／刷卡]")
+            c4.caption("即時餘票以官網為準")
             c5.write("")
             c5.link_button(btn_label, url, use_container_width=True)
 
-st.title("全台客運票價與座位整合查詢系統")
+st.title("全台客運票價與時刻整合查詢系統")
 if "TDX_CLIENT_ID" not in st.secrets:
     st.warning("系統尚未設定 TDX API 金鑰，請至後台 Settings 的 Secrets 完成配置。")
     st.stop()
@@ -82,7 +83,7 @@ with st.container(border=True):
     e_time = d5.time_input("最晚時間", time(23, 59))
 
     b1, _, b2 = st.columns([1.5, 2.5, 1.5])
-    sort_by = b1.selectbox("排序依據", ["票價由低至高", "出發時間由早至晚", "剩餘座位由多至少"])
+    sort_by = b1.selectbox("排序依據", ["票價由低至高", "出發時間由早至晚"])
     b2.write("")
     if b2.button("查詢班次", type="primary", use_container_width=True):
         st.session_state["q"] = {"oc": oc, "os": os_val, "dc": dc, "ds": ds_val, "d": t_date, "p": p_type, "m": t_mode, "t1": s_time, "t2": e_time, "s": sort_by}
@@ -91,8 +92,9 @@ if "q" in st.session_state:
     q = st.session_state["q"]
     st.divider()
     st.subheader(f"查詢結果｜{q['oc']}（{q['os']}）至 {q['dc']}（{q['ds']}）")
+    st.caption(NOTICE)
     try:
-        trips = api.query_trips(tok, db, q["os"], q["dc"], q["ds"], q["d"].weekday(), str(q["d"]))
+        trips = api.query_trips(tok, db, q["os"], q["dc"], q["ds"], q["d"].weekday())
     except RuntimeError:
         st.warning("查詢頻率已達 TDX 每分鐘上限，請稍候一分鐘後再點擊「查詢班次」。")
         st.stop()
@@ -110,16 +112,17 @@ if "q" in st.session_state:
         else:
             is_wk = q["d"].weekday() >= 5
             df["price"] = df.apply(lambda r: r["hp"] if ("敬老" in q["p"] or "愛心" in q["p"]) else (int(round(r["bp"] * (0.9 if is_wk else 0.85))) if "學生" in q["p"] else r["bp"]), axis=1)
-            df = df.sort_values(by=["price", "dep"] if q["s"] == "票價由低至高" else (["seats", "price"] if q["s"] == "剩餘座位由多至少" else ["dep"]), ascending=[False, True] if q["s"] == "剩餘座位由多至少" else True)
+            df = df.sort_values(by=["price", "dep"] if q["s"] == "票價由低至高" else ["dep"])
             show_cards(df, q["p"], is_wk)
 else:
     st.divider()
-    st.subheader("即時班次與餘票概況")
+    st.subheader("即時班次概況")
+    st.caption(NOTICE)
     today, now_str, feat = datetime.today(), datetime.now().strftime("%H:%M"), []
     for o_nm, d_ct, d_nm in [("臺北轉運站", "臺中市", "朝馬"), ("市府轉運站", "宜蘭縣", "羅東轉運站"), ("朝馬", "臺南市", "臺南轉運站")]:
         try:
-            tl = api.query_trips(tok, db, o_nm, d_ct, d_nm, today.weekday(), str(today.date()))
-            up = [t for t in tl if t["seats"] > 0 and t["dep"] >= now_str] or [t for t in tl if t["seats"] > 0]
+            tl = api.query_trips(tok, db, o_nm, d_ct, d_nm, today.weekday())
+            up = [t for t in tl if t["dep"] >= now_str] or tl
             feat.extend(up[:2])
             if len(feat) >= 4: break
         except Exception:
