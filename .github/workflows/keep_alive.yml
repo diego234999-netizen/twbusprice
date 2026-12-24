@@ -11,4 +11,6 @@ jobs:
     steps:
       - name: Visit Streamlit App
         run: |
-          google-chrome --headless --no-sandbox --disable-gpu --dump-dom --virtual-time-budget=15000 "https://streamlit.app" > /dev/null
+          SUB="twbuscheapprice"
+          DOM="streamlit.app"
+          google-chrome --headless --no-sandbox --disable-gpu --dump-dom --virtual-time-budget=15000 "https://${SUB}.${DOM}" > /dev/null
