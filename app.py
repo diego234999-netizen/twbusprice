@@ -1,508 +1,133 @@
 import streamlit as st
 import pandas as pd
-
-from datetime import date, time
-
+from datetime import datetime, time
 import bus_api as api
 
+st.set_page_config(page_title="全台客運票價與時刻整合查詢系統", layout="wide")
 
-# =====================================
-# 網站設定
-# =====================================
+LINKS = {
+    "國光": "https://order." + "kingbus.com.tw/",
+    "統聯": "https://www." + "ubus.com.tw/",
+    "和欣": "https://www." + "ebus.com.tw/",
+    "葛瑪蘭": "https://web." + "kamalan.com.tw/",
+    "首都": "https://www." + "capital-bus.com.tw/",
+    "臺北客運": "https://www." + "tpebus.com.tw/",
+    "日統": "https://www." + "solarbus.com.tw/",
+    "南投客運": "http://www." + "ntbus.com.tw/",
+    "全航客運": "http://www." + "chbus.com.tw/",
+    "員林客運": "http://www." + "ylbus.com.tw/",
+    "高雄客運": "https://www." + "ksbus.com.tw/",
+    "屏東客運": "http://www." + "ptbus.com.tw/",
+    "東台灣客運": "https://www." + "ettbus.com.tw/",
+}
+DEF_URL = "https://www." + "taiwanbus.tw/"
+NOTICE = "資料說明：本系統串接交通部 TDX 開放平臺（票價為法定核定上限參考價，中途站時刻採站序比例推算）；實際優惠促銷價、發車時刻及即時剩餘座位，一律以各客運公司官網為準。"
 
-st.set_page_config(
-    page_title="全台客運票價智慧比價系統",
-    page_icon="🚌",
-    layout="wide"
-)
+def show_cards(df, ptype, is_wk):
+    df = df.copy()
+    df["price"] = df.apply(lambda r: r["hp"] if ("敬老" in ptype or "愛心" in ptype) else (int(round(r["bp"] * (0.9 if is_wk else 0.85))) if "學生" in ptype else r["bp"]), axis=1)
+    min_p = df["price"].min() if not df.empty else None
+    for _, r in df.iterrows():
+        low = (min_p is not None) and (r["price"] == min_p)
+        url = next((v for k, v in LINKS.items() if k in r["co"]), DEF_URL)
+        online = r.get("online", True)
+        btn_label = "前往官網訂票" if online else "前往官網查詢"
+        with st.container(border=True):
+            c1, c2, c3, c4, c5 = st.columns([2.5, 1.7, 1.3, 1.4, 1.2])
+            c1.markdown(f"#### :orange[{r['co']}]（{r['id']}）" if low else f"#### {r['co']}（{r['id']}）")
+            if low:
+                c1.markdown(":orange-background[**最低參考票價**]")
+            c1.caption(r["note"])
+            c2.markdown(f"#### {r['dep']} - {r['arr']}")
+            c2.caption(f"{r['o']} 至 {r['d']}")
+            c3.markdown(f"#### :orange[NT$ {r['price']}]" if low else f"#### NT$ {r['price']}")
+            c3.caption(f"{ptype.split('（')[0]}｜核定上限")
+            c4.markdown("#### :green[開放官網劃位]" if online else "#### :gray[現場購票／刷卡]")
+            c4.caption("即時餘票以官網為準")
+            c5.write("")
+            c5.link_button(btn_label, url, use_container_width=True)
 
-
-# =====================================
-# 網站標題
-# =====================================
-
-st.title("🚌 全台客運票價智慧比價系統")
-
-st.markdown(
-    """
-    比較全台客運票價，尋找符合需求的搭乘方案。
-
-    **支援的購票方式：**
-    - 🎫 客運公司官網線上訂票
-    - 🏪 客運站現場購買紙本車票
-    """
-)
-
-st.info(
-    "本網站僅收錄已確認購票方式的客運站點。"
-    "票價與時刻為 TDX 資料參考值，"
-    "實際售票價格、班次及剩餘座位"
-    "請以客運公司公告為準。"
-)
-
-
-# =====================================
-# TDX API 金鑰
-# =====================================
+st.title("全台客運票價與時刻整合查詢系統")
+if "TDX_CLIENT_ID" not in st.secrets:
+    st.warning("系統尚未設定 TDX API 金鑰，請至後台 Settings 的 Secrets 完成配置。")
+    st.stop()
 
 try:
-
-    CLIENT_ID = st.secrets["TDX_CLIENT_ID"]
-
-    CLIENT_SECRET = st.secrets[
-        "TDX_CLIENT_SECRET"
-    ]
-
-except (KeyError, FileNotFoundError):
-
-    st.error(
-        "尚未設定 TDX API 金鑰。"
-        "請至 Streamlit Cloud Secrets 設定。"
-    )
-
+    tok = api.get_token(st.secrets["TDX_CLIENT_ID"], st.secrets["TDX_CLIENT_SECRET"])
+    db = api.build_fast_db(tok)
+except Exception as e:
+    st.error(f"TDX 資料連線異常，請於一分鐘後重新整理頁面：{e}")
     st.stop()
 
-
-# =====================================
-# 取得客運資料
-# =====================================
-
-try:
-
-    with st.spinner(
-        "正在載入全台客運資料..."
-    ):
-
-        db = api.build_db(
-            CLIENT_ID,
-            CLIENT_SECRET
-        )
-
-except api.TDXError as exc:
-
-    st.error(
-        f"客運資料載入失敗：{exc}"
-    )
-
-    st.stop()
-
-
-origins = db["origins"]
-
-
-# =====================================
-# 售票站資料檢查
-# =====================================
-
-if not origins:
-
-    st.warning(
-        "目前尚無已驗證的售票站點。"
-    )
-
-    st.markdown(
-        """
-        ### 如何啟用查詢？
-
-        請在 `bus_api.py` 的
-        `VERIFIED_TICKETS` 中加入
-        已確認支援線上訂票或現場紙本購票的站點。
-
-        每筆資料必須包含：
-
-        - 客運業者名稱
-        - TDX RouteUID
-        - TDX StopUID
-        - 購票方式
-
-        系統不會把未確認的普通站牌
-        自動視為售票站。
-        """
-    )
-
-    st.stop()
-
-
-# =====================================
-# 查詢介面
-# =====================================
-
-st.divider()
-
-st.subheader("🔎 查詢客運")
+city_stations = db["city_stations"]
+od_routes = db["od_routes"]
 
 with st.container(border=True):
-
+    st.subheader("查詢條件")
     c1, c2, c3, c4 = st.columns(4)
+    ocs = api.sort_cities(list(city_stations.keys()))
+    oc = c1.selectbox("出發縣市", ocs, index=ocs.index("臺北市") if "臺北市" in ocs else 0)
+    oss = city_stations.get(oc, [])
+    os_val = c2.selectbox("出發站點", oss, index=next((i for i, s in enumerate(oss) if "轉運站" in s or "朝馬" in s), 0))
 
-    origin_cities = sorted(
-        origins.keys()
-    )
+    valid_dcs = api.sort_cities(list({k[1] for k in od_routes.keys() if k[0] == os_val}))
+    dc = c3.selectbox("目的縣市", valid_dcs, index=valid_dcs.index("臺中市") if "臺中市" in valid_dcs else 0)
+    dss = sorted(list({k[2] for k in od_routes.keys() if k[0] == os_val and k[1] == dc}))
+    ds_val = c4.selectbox("目的站點", dss, index=next((i for i, s in enumerate(dss) if "朝馬" in s or "轉運站" in s), 0))
 
-    default_index = (
-        origin_cities.index("臺北市")
-        if "臺北市" in origin_cities
-        else 0
-    )
+    d1, d2, d3, d4, d5 = st.columns([1.2, 1.5, 1.1, 1, 1])
+    t_date = d1.date_input("搭乘日期", datetime.today())
+    p_type = d2.selectbox("票種身分", ["全票", "學生票（依平假日費率計算）", "敬老票（65歲以上半價）", "愛心票（身心障礙半價）"])
+    t_mode = d3.selectbox("時間篩選基準", ["依出發時間", "依抵達時間"])
+    s_time = d4.time_input("最早時間", time(0, 0))
+    e_time = d5.time_input("最晚時間", time(23, 59))
 
-    oc = c1.selectbox(
-        "出發縣市",
-        origin_cities,
-        index=default_index
-    )
+    b1, _, b2 = st.columns([1.5, 2.5, 1.5])
+    sort_by = b1.selectbox("排序依據", ["票價由低至高", "出發時間由早至晚"])
+    b2.write("")
+    if b2.button("查詢班次", type="primary", use_container_width=True):
+        st.session_state["q"] = {"oc": oc, "os": os_val, "dc": dc, "ds": ds_val, "d": t_date, "p": p_type, "m": t_mode, "t1": s_time, "t2": e_time, "s": sort_by}
 
-    origin_stations = origins.get(
-        oc,
-        []
-    )
-
-    os = c2.selectbox(
-        "出發站點",
-        origin_stations
-    )
-
-    destination_cities = sorted({
-        key[2]
-        for key in db["od"]
-        if (
-            key[0] == oc
-            and key[1] == os
-        )
-    })
-
-    dc = c3.selectbox(
-        "目的縣市",
-        destination_cities
-    )
-
-    destination_stations = sorted({
-        key[3]
-        for key in db["od"]
-        if (
-            key[0] == oc
-            and key[1] == os
-            and key[2] == dc
-        )
-    })
-
-    ds = c4.selectbox(
-        "目的站點",
-        destination_stations
-    )
-
+if "q" in st.session_state:
+    q = st.session_state["q"]
     st.divider()
-
-    d1, d2, d3, d4 = st.columns(4)
-
-    travel_date = d1.date_input(
-        "搭乘日期",
-        date.today(),
-        min_value=date.today()
-    )
-
-    earliest = d2.time_input(
-        "最早出發時間",
-        time(0, 0)
-    )
-
-    latest = d3.time_input(
-        "最晚出發時間",
-        time(23, 59)
-    )
-
-    ticket_filter = d4.selectbox(
-        "購票方式",
-        [
-            "全部",
-            "線上訂票",
-            "現場紙本購票"
-        ]
-    )
-
-    sort_by = st.selectbox(
-        "排序方式",
-        [
-            "票價由低至高",
-            "出發時間由早至晚"
-        ]
-    )
-
-    search = st.button(
-        "🔍 搜尋最便宜客運",
-        type="primary",
-        use_container_width=True
-    )
-
-
-# =====================================
-# 儲存查詢條件
-# =====================================
-
-if search:
-
-    st.session_state["query"] = {
-        "oc": oc,
-        "os": os,
-        "dc": dc,
-        "ds": ds,
-        "date": travel_date,
-        "earliest": earliest,
-        "latest": latest,
-        "ticket": ticket_filter,
-        "sort": sort_by
-    }
-
-
-# =====================================
-# 顯示查詢結果
-# =====================================
-
-if "query" in st.session_state:
-
-    q = st.session_state["query"]
-
-    st.divider()
-
-    st.subheader("🏆 客運比價結果")
-
-    st.markdown(
-        f"""
-        **出發：** {q['oc']} {q['os']}
-
-        **目的：** {q['dc']} {q['ds']}
-
-        **日期：** {q['date']}
-        """
-    )
-
-    if q["earliest"] > q["latest"]:
-
-        st.warning(
-            "最早出發時間不可晚於最晚出發時間。"
-        )
-
+    st.subheader(f"查詢結果｜{q['oc']}（{q['os']}）至 {q['dc']}（{q['ds']}）")
+    st.caption(NOTICE)
+    try:
+        trips = api.query_trips(tok, db, q["os"], q["dc"], q["ds"], q["d"].weekday())
+    except RuntimeError:
+        st.warning("查詢頻率已達 TDX 每分鐘上限，請稍候一分鐘後再點擊「查詢班次」。")
         st.stop()
 
-    with st.spinner(
-        "正在搜尋符合條件的客運班次..."
-    ):
-
-        trips, errors = api.query_trips(
-            CLIENT_ID,
-            CLIENT_SECRET,
-            db,
-            q["oc"],
-            q["os"],
-            q["dc"],
-            q["ds"],
-            q["date"].weekday()
-        )
-
-    if errors:
-
-        st.warning(
-            f"有 {len(errors)} 筆路線查詢失敗，"
-            "目前結果可能不完整。"
-        )
-
     if not trips:
-
-        st.info(
-            "目前查無符合條件、"
-            "且具有明確票價與時刻資料的班次。"
-        )
-
+        st.info("查無此起訖站之電子時刻表班次，建議改選該縣市主要轉運站重新查詢。")
     else:
-
-        df = pd.DataFrame(trips)
-
-        df = df.drop_duplicates(
-            subset=[
-                "co",
-                "id",
-                "o",
-                "d",
-                "dep",
-                "arr",
-                "price",
-                "ticket"
-            ]
-        )
-
-        # =============================
-        # 購票方式篩選
-        # =============================
-
-        if q["ticket"] == "線上訂票":
-
-            df = df[
-                df["ticket"] == "online"
-            ]
-
-        elif q["ticket"] == "現場紙本購票":
-
-            df = df[
-                df["ticket"] == "counter"
-            ]
-
-        # =============================
-        # 時間篩選
-        # =============================
-
-        df["time_obj"] = pd.to_datetime(
-            df["dep"],
-            format="%H:%M",
-            errors="coerce"
-        ).dt.time
-
-        df = df.dropna(
-            subset=["time_obj"]
-        )
-
-        df = df[
-            (df["time_obj"] >= q["earliest"])
-            &
-            (df["time_obj"] <= q["latest"])
-        ]
-
+        df = pd.DataFrame(trips).drop_duplicates(subset=["co", "id", "dep"])
+        col = "dep" if q["m"] == "依出發時間" else "arr"
+        df["tobj"] = pd.to_datetime(df[col], format="%H:%M", errors="coerce").dt.time
+        df = df.dropna(subset=["tobj"])
+        df = df[(df["tobj"] >= q["t1"]) & (df["tobj"] <= q["t2"])]
         if df.empty:
-
-            st.info(
-                "指定條件內沒有符合的客運班次。"
-            )
-
+            st.info("指定時段內無符合條件之班次，請放寬時間區間後重新查詢。")
         else:
-
-            # =============================
-            # 排序
-            # =============================
-
-            if q["sort"] == "票價由低至高":
-
-                df = df.sort_values(
-                    ["price", "dep"]
-                )
-
-            else:
-
-                df = df.sort_values(
-                    ["dep", "price"]
-                )
-
-            lowest = int(
-                df["price"].min()
-            )
-
-            # =============================
-            # 統計
-            # =============================
-
-            a, b, c = st.columns(3)
-
-            a.metric(
-                "最低全票參考價",
-                f"NT$ {lowest}"
-            )
-
-            b.metric(
-                "符合條件班次",
-                len(df)
-            )
-
-            c.metric(
-                "客運業者數量",
-                df["co"].nunique()
-            )
-
-            st.divider()
-
-            # =============================
-            # 客運卡片
-            # =============================
-
-            for _, row in df.iterrows():
-
-                with st.container(border=True):
-
-                    c1, c2, c3, c4 = st.columns(
-                        [2.2, 1.8, 1.4, 1.6]
-                    )
-
-                    # 客運公司
-                    c1.markdown(
-                        f"### {row['co']}"
-                    )
-
-                    c1.caption(
-                        f"路線：{row['id']}"
-                    )
-
-                    c1.caption(
-                        f"{row['o']} → {row['d']}"
-                    )
-
-                    # 時間
-                    c2.markdown(
-                        f"### {row['dep']}"
-                    )
-
-                    arrival = (
-                        row["arr"]
-                        if row["arr"]
-                        else "未提供"
-                    )
-
-                    c2.caption(
-                        f"抵達：{arrival}"
-                    )
-
-                    # 票價
-                    c3.markdown(
-                        f"### NT$ {int(row['price'])}"
-                    )
-
-                    if int(row["price"]) == lowest:
-
-                        c3.success(
-                            "🏆 最低參考價"
-                        )
-
-                    # 購票方式
-                    ticket = row["ticket"]
-
-                    if ticket == "online":
-
-                        c4.success(
-                            "🎫 線上訂票"
-                        )
-
-                        button_text = "前往官網訂票"
-
-                    else:
-
-                        c4.info(
-                            "🏪 現場紙本購票"
-                        )
-
-                        button_text = "查看客運官網"
-
-                    c4.link_button(
-                        button_text,
-                        row["url"],
-                        use_container_width=True
-                    )
-
-            st.caption(
-                "以上為 TDX 提供的全票參考價與"
-                "靜態班表，並非即時售票結果。"
-                "實際資訊以客運公司為準。"
-            )
-
+            is_wk = q["d"].weekday() >= 5
+            df["price"] = df.apply(lambda r: r["hp"] if ("敬老" in q["p"] or "愛心" in q["p"]) else (int(round(r["bp"] * (0.9 if is_wk else 0.85))) if "學生" in q["p"] else r["bp"]), axis=1)
+            df = df.sort_values(by=["price", "dep"] if q["s"] == "票價由低至高" else ["dep"])
+            show_cards(df, q["p"], is_wk)
 else:
-
     st.divider()
-
-    st.info(
-        "請選擇出發地、目的地、"
-        "日期與時間後開始查詢。"
-    )
+    st.subheader("即時班次概況")
+    st.caption(NOTICE)
+    today, now_str, feat = datetime.today(), datetime.now().strftime("%H:%M"), []
+    for o_nm, d_ct, d_nm in [("臺北轉運站", "臺中市", "朝馬"), ("市府轉運站", "宜蘭縣", "羅東轉運站"), ("朝馬", "臺南市", "臺南轉運站")]:
+        try:
+            tl = api.query_trips(tok, db, o_nm, d_ct, d_nm, today.weekday())
+            up = [t for t in tl if t["dep"] >= now_str] or tl
+            feat.extend(up[:2])
+            if len(feat) >= 4: break
+        except Exception:
+            break
+    if feat:
+        show_cards(pd.DataFrame(feat).drop_duplicates(subset=["co", "id", "dep"]).head(6), "全票", today.weekday() >= 5)
+    else:
+        st.info("請於上方設定起訖站點與搭乘條件後，點擊「查詢班次」檢視比價結果。")
