@@ -197,21 +197,18 @@ else:
                 is_cheapest = row["final_price"] == min_price
                 card_bg = "#FFFBEB" if is_cheapest else "#FFFFFF"
                 border_color = "#F59E0B" if is_cheapest else "#E5E7EB"
-                badge_html = '<span style="background-color:#F59E0B; color:white; padding:3px 10px; border-radius:12px; font-weight:bold; font-size:13px;">🔥 最低票價</span>' if is_cheapest else ""
+                badge = " 🔥 最低票價" if is_cheapest else ""
                 price_color = "#D97706" if is_cheapest else "#111827"
                 booking_url = next((v for k, v in BOOKING_LINKS.items() if k in row["company"]), "https://taiwanbus.tw")
 
                 c1, c2 = st.columns([5, 1])
                 with c1:
-                    st.markdown(f"""
-                    <div style="background-color:{card_bg}; border: 2px solid {border_color}; border-radius: 12px; padding: 14px 18px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;">
-                        <div style="min-width: 200px;">
-                            <div style="font-size: 18px; font-weight: bold; color: #1F2937;">
-                                {row['company']} <span style="font-size: 14px; color: #6B7280;">({row['route']} 路線)</span> {badge_html}
-                            </div>
-                            <div style="font-size: 13px; color: #6B7280; margin-top: 4px;">{row['note']}</div>
-                        </div>
-                        <div style="text-align: center; min-width: 180px;">
-                            <span style="font-size: 20px; font-weight: bold; color: #111827;">{row['dep']}</span>
-                            <span style="color: #9CA3AF; margin: 0 8px;">➔</span>
-                            <span style="font-size: 20px; font-weight: bold; color: #111827;">{row['arr']}</span>
+                    html_parts = [
+                        f'<div style="background-color:{card_bg}; border:2px solid {border_color}; border-radius:12px; padding:14px 18px; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap;">',
+                        f'<div style="min-width:200px;"><div style="font-size:18px; font-weight:bold; color:#1F2937;">{row["company"]} <span style="font-size:14px; color:#6B7280;">({row["route"]} 路線)</span><span style="color:#D97706; font-size:14px;">{badge}</span></div>',
+                        f'<div style="font-size:13px; color:#6B7280; margin-top:4px;">{row["note"]}</div></div>',
+                        f'<div style="text-align:center; min-width:180px;"><span style="font-size:20px; font-weight:bold; color:#111827;">{row["dep"]} ➔ {row["arr"]}</span>',
+                        f'<div style="font-size:12px; color:#6B7280;">{row["origin"]} → {row["dest"]}</div></div>',
+                        f'<div style="text-align:right; min-width:120px;"><div style="font-size:24px; font-weight:800; color:{price_color};">NT$ {row["final_price"]}</div>',
+                        f'<div style="font-size:12px; color:#059669;">官方申報票價</div></div></div>'
+                    ]
