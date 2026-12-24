@@ -1,5 +1,5 @@
 import streamlit as st
-import requests, hashlib, time, re
+import requests, hashlib, time, re, gc
 
 TDX_HOST = "tdx." + "transportdata.tw"
 TOKEN_URL = f"https://{TDX_HOST}/auth/realms/TDXConnect/protocol/openid-connect/token"
@@ -30,16 +30,12 @@ def get_token(cid, csec):
     r.raise_for_status()
     return r.json()["access_token"]
 
-@st.cache_resource(ttl=86400, show_spinner="正在建立支援網路訂票之長途客運資料庫...")
+@st.cache_resource(ttl=86400, show_spinner="正在載入全台國道客運站點索引...")
 def build_fast_db(tok):
     hdr = {"Authorization": f"Bearer {tok}"}
-    def get_api(ep):
-        time.sleep(0.35)
-        res = requests.get(f"{API_BASE}/{ep}?$format=JSON", headers=hdr, timeout=25)
-        res.raise_for_status()
-        return res.json()
+    r_url = f"{API_BASE}/Route/InterCity?$select=RouteUID,Operators,DepartureStopNameZh,DestinationStopNameZh&$format=JSON"
+    r_res = requests.get(r_url, headers=hdr, timeout=20).json()
 
-    r_res, s_res, f_res, t_res = get_api("Route/InterCity"), get_api("StopOfRoute/InterCity"), get_api("RouteFare/InterCity"), get_api("Schedule/InterCity")
     op_map, endpoints = {}, set()
     for x in r_res:
         uid = x.get("RouteUID", "")
@@ -49,19 +45,14 @@ def build_fast_db(tok):
             for k in ["DepartureStopNameZh", "DestinationStopNameZh"]:
                 nm = clean_stop(get_zh(x.get(k)))
                 if nm: endpoints.add(nm)
+    del r_res
+    gc.collect()
 
-    fares_map = {}
-    for it in f_res:
-        recs = []
-        for c in [it] + (it.get("SubRoutes") or []):
-            for od in (c or {}).get("ODFares") or []:
-                recs.append((clean_stop(get_zh((od.get("OriginStop") or {}).get("StopName"))), clean_stop(get_zh((od.get("DestinationStop") or {}).get("StopName"))), od.get("Fares") or []))
-            for sf in (c or {}).get("StageFares") or []:
-                recs.append((clean_stop(get_zh((sf.get("OriginStage") or {}).get("StageName"))), clean_stop(get_zh((sf.get("DestinationStage") or {}).get("StageName"))), sf.get("Fares") or []))
-        for k in [it.get("RouteUID"), it.get("RouteID"), get_zh(it.get("RouteName"))]:
-            if k and recs: fares_map.setdefault(str(k).strip(), []).extend(recs)
+    time.sleep(0.5)
+    s_url = f"{API_BASE}/StopOfRoute/InterCity?$select=RouteUID,RouteName,Stops&$format=JSON"
+    s_res = requests.get(s_url, headers=hdr, timeout=25).json()
 
-    city_stations, od_routes, fare_cache = {}, {}, {}
+    city_stations, od_routes = {}, {}
     for x in s_res:
         uid = x.get("RouteUID", "")
         if uid not in op_map: continue
@@ -78,36 +69,57 @@ def build_fast_db(tok):
             for j in range(i + 1, len(stops)):
                 d_nm, d_ct, d_brd = stops[j]
                 if d_brd == 1 or o_nm == d_nm or o_ct == d_ct or {o_ct, d_ct}.issubset(COMMUTER): continue
-                for on, dn, flist in (fares_map.get(uid) or fares_map.get(rid) or []):
-                    if match_stop(o_nm, on) and match_stop(d_nm, dn):
-                        bps = [int(float(f["Price"])) for f in flist if f.get("FareClass") == 1 and f.get("Price")]
-                        hps = [int(float(f["Price"])) for f in flist if f.get("FareClass") in [2, 3] and f.get("Price")]
-                        if bps and bps[0] >= 110:
-                            city_stations.setdefault(o_ct, set()).add(o_nm)
-                            od_routes.setdefault((o_nm, d_ct, d_nm), []).append((uid, rid, co))
-                            fare_cache[(uid, o_nm, d_nm)] = (bps[0], hps[0] if hps else int(round(bps[0] * 0.5)))
-                            break
+                city_stations.setdefault(o_ct, set()).add(o_nm)
+                od_routes.setdefault((o_nm, d_ct, d_nm), []).append((uid, rid, co))
 
-    sched_map = {}
-    for it in t_res:
-        for k in [it.get("RouteUID"), it.get("RouteID"), get_zh(it.get("RouteName"))]:
-            if k: sched_map.setdefault(str(k).strip(), []).append(it)
+    del s_res
+    gc.collect()
+    return {"city_stations": {c: sorted(list(s)) for c, s in city_stations.items()}, "od_routes": od_routes}
 
-    return {"city_stations": {c: sorted(list(s)) for c, s in city_stations.items()}, "od_routes": od_routes, "fare_cache": fare_cache, "sched": sched_map}
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_route_detail(tok, uid, rid):
+    hdr = {"Authorization": f"Bearer {tok}"}
+    time.sleep(0.4)
+    f_res = requests.get(f"{API_BASE}/RouteFare/InterCity/{rid}?$format=JSON", headers=hdr, timeout=15)
+    f_res.raise_for_status()
+    time.sleep(0.4)
+    t_res = requests.get(f"{API_BASE}/Schedule/InterCity/{rid}?$format=JSON", headers=hdr, timeout=15)
+    t_res.raise_for_status()
 
-def query_trips(db, o, dc, d, widx, dstr):
+    fares = [it for it in f_res.json() if it.get("RouteUID") == uid or get_zh(it.get("RouteName")) == rid]
+    scheds = [it for it in t_res.json() if it.get("RouteUID") == uid or get_zh(it.get("RouteName")) == rid]
+    return fares, scheds
+
+def query_trips(tok, db, o, dc, d, widx, dstr):
     day = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][widx]
     seen, uniq = set(), []
     for uid, rid, co in db["od_routes"].get((o, dc, d), []):
         if uid not in seen:
             seen.add(uid)
             uniq.append((uid, rid, co))
+
     out = []
-    for uid, rid, co in uniq[:15]:
-        fp = db["fare_cache"].get((uid, o, d))
-        if not fp: continue
-        bp, hp = fp
-        for it in (db["sched"].get(uid) or db["sched"].get(rid) or []):
+    for uid, rid, co in uniq[:4]:
+        fares, scheds = fetch_route_detail(tok, uid, rid)
+        bp, hp = None, None
+        for it in fares:
+            for c in [it] + (it.get("SubRoutes") or []):
+                for od in (c or {}).get("ODFares") or []:
+                    if match_stop(o, clean_stop(get_zh((od.get("OriginStop") or {}).get("StopName")))) and match_stop(d, clean_stop(get_zh((od.get("DestinationStop") or {}).get("StopName")))):
+                        for f in od.get("Fares") or []:
+                            if f.get("FareClass") == 1 and bp is None: bp = int(float(f["Price"]))
+                            elif f.get("FareClass") in [2, 3] and hp is None: hp = int(float(f["Price"]))
+                if bp is None:
+                    for sf in (c or {}).get("StageFares") or []:
+                        if match_stop(o, clean_stop(get_zh((sf.get("OriginStage") or {}).get("StageName")))) and match_stop(d, clean_stop(get_zh((sf.get("DestinationStage") or {}).get("StageName")))):
+                            for f in sf.get("Fares") or []:
+                                if f.get("FareClass") == 1 and bp is None: bp = int(float(f["Price"]))
+                                elif f.get("FareClass") in [2, 3] and hp is None: hp = int(float(f["Price"]))
+
+        if bp is None or bp < 110: continue
+        hp = hp or int(round(bp * 0.5))
+
+        for it in scheds:
             for c in [it] + (it.get("SubRoutes") or []):
                 for tb in (c or {}).get("Timetables") or []:
                     if tb.get("ServiceDay", {}).get(day, 1) == 1 and len(tb.get("StopTimes") or []) >= 2:
