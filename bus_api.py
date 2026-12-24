@@ -8,6 +8,9 @@ TDX_HOST = "tdx." + "transportdata.tw"
 TOKEN_URL = f"https://{TDX_HOST}/auth/realms/TDXConnect/protocol/openid-connect/token"
 API_BASE = f"https://{TDX_HOST}/api/basic/v2/Bus"
 
+ONLINE_OPS = ["國光", "統聯", "和欣", "葛瑪蘭", "首都", "大都會", "日統"]
+COMMUTER_CITIES = {"臺北市", "新北市", "基隆市", "桃園市"}
+
 CODE_TO_CITY = {
     "KEE": "基隆市", "TPE": "臺北市", "NWT": "新北市", "TAO": "桃園市",
     "HSZ": "新竹市", "HSQ": "新竹縣", "MIA": "苗栗縣", "TXG": "臺中市",
@@ -21,9 +24,9 @@ CITY_ORDER = list(CODE_TO_CITY.values()) + ["其他地區"]
 HUB_KEYS = [
     "轉運", "總站", "客運", "車站", "朝馬", "水湳", "中港", "干城",
     "經國", "重陽", "清大", "交大", "頭份", "竹南", "員林", "草屯",
-    "埔里", "日月潭", "溪頭", "西螺", "斗六", "北港", "民雄", "麻豆",
-    "新營", "永康", "仁德", "楠梓", "岡山", "建國", "九如", "潮州",
-    "東港", "枋寮", "恆春", "墾丁", "礁溪", "羅東", "蘇澳", "機場"
+    "埔里", "西螺", "斗六", "北港", "民雄", "麻豆", "新營", "永康",
+    "仁德", "楠梓", "岡山", "建國", "九如", "潮州", "東港", "枋寮",
+    "恆春", "墾丁", "礁溪", "羅東", "蘇澳", "機場"
 ]
 EXCLUDE_KEYS = ["新光", "遠百", "百貨", "國小", "國中", "高中", "大學", "醫院", "路口", "公園", "市場", "廟", "宮", "下客"]
 
@@ -34,13 +37,14 @@ def get_zh(val):
 
 def clean_stop(name):
     s = re.sub(r"[\(（].*?[\)）]", "", name).replace("台", "臺").strip()
+    if s.endswith("站") and not any(s.endswith(x) for x in ["車站", "轉運站", "總站", "航站"]):
+        s = s[:-1]
     return s or name
 
 def match_stop(a, b):
     if not a or not b:
         return False
-    a_base, b_base = a.rstrip("站"), b.rstrip("站")
-    return a == b or a_base == b_base or (len(a_base) >= 2 and a_base in b_base) or (len(b_base) >= 2 and b_base in a_base)
+    return a == b or (len(a) >= 2 and a in b) or (len(b) >= 2 and b in a)
 
 def sort_cities(cs):
     return sorted(cs, key=lambda x: CITY_ORDER.index(x) if x in CITY_ORDER else 99)
@@ -51,7 +55,7 @@ def get_token(cid, csec):
     r.raise_for_status()
     return r.json()["access_token"]
 
-@st.cache_resource(ttl=86400, show_spinner="正在建立全台客運站點與班次索引...")
+@st.cache_resource(ttl=86400, show_spinner="正在建立支援網路訂票之長途客運資料庫...")
 def build_fast_db(tok):
     hdr = {"Authorization": f"Bearer {tok}"}
     def get_api(ep):
@@ -69,11 +73,13 @@ def build_fast_db(tok):
     for x in r_res:
         uid = x.get("RouteUID", "")
         ops = x.get("Operators") or []
-        op_map[uid] = get_zh(ops[0].get("OperatorName")) if ops else "客運業者"
-        for k in ["DepartureStopNameZh", "DestinationStopNameZh"]:
-            nm = clean_stop(get_zh(x.get(k)))
-            if nm:
-                endpoints.add(nm)
+        co = get_zh(ops[0].get("OperatorName")) if ops else ""
+        if any(k in co for k in ONLINE_OPS):
+            op_map[uid] = co
+            for k in ["DepartureStopNameZh", "DestinationStopNameZh"]:
+                nm = clean_stop(get_zh(x.get(k)))
+                if nm:
+                    endpoints.add(nm)
 
     def valid_hub(raw_nm, clean_nm):
         if "下客" in raw_nm:
@@ -84,13 +90,35 @@ def build_fast_db(tok):
             return False
         return any(k in clean_nm for k in HUB_KEYS)
 
-    city_stations, od_routes = {}, {}
+    fares_map = {}
+    for it in f_res:
+        key = it.get("RouteUID") or get_zh(it.get("RouteName"))
+        if key:
+            fares_map.setdefault(key, []).append(it)
+
+    def get_od_fare(uid, rid, o, d):
+        for it in (fares_map.get(uid) or fares_map.get(rid) or []):
+            for od in it.get("ODFares") or []:
+                on = clean_stop(get_zh(od.get("OriginStop", {}).get("StopName")))
+                dn = clean_stop(get_zh(od.get("DestinationStop", {}).get("StopName")))
+                if match_stop(o, on) and match_stop(d, dn):
+                    bp, hp = None, None
+                    for f in od.get("Fares") or []:
+                        if f.get("FareClass") == 1 and bp is None:
+                            bp = int(f["Price"])
+                        elif f.get("FareClass") in [2, 3] and hp is None:
+                            hp = int(f["Price"])
+                    if bp is not None and bp >= 110:
+                        return bp, (hp or int(round(bp * 0.5)))
+        return None
+
+    city_stations, od_routes, fare_cache = {}, {}, {}
     for x in s_res:
         uid = x.get("RouteUID", "")
-        rid = get_zh(x.get("RouteName")) or uid
-        if not uid:
+        if uid not in op_map:
             continue
-        co = op_map.get(uid, "客運業者")
+        rid = get_zh(x.get("RouteName")) or uid
+        co = op_map[uid]
         stops = []
         for stp in x.get("Stops") or []:
             raw_nm = get_zh(stp.get("StopName"))
@@ -106,16 +134,17 @@ def build_fast_db(tok):
                     continue
                 for j in range(i + 1, len(stops)):
                     d_nm, d_ct, d_brd = stops[j]
-                    if d_brd == 1 or o_nm == d_nm:
+                    if d_brd == 1 or o_nm == d_nm or o_ct == d_ct:
                         continue
-                    city_stations.setdefault(o_ct, set()).add(o_nm)
-                    od_routes.setdefault((o_nm, d_ct, d_nm), []).append((uid, rid, co, j - i))
+                    if {o_ct, d_ct}.issubset(COMMUTER_CITIES):
+                        continue
+                    f_pair = get_od_fare(uid, rid, o_nm, d_nm)
+                    if f_pair:
+                        city_stations.setdefault(o_ct, set()).add(o_nm)
+                        od_routes.setdefault((o_nm, d_ct, d_nm), []).append((uid, rid, co))
+                        fare_cache[(uid, o_nm, d_nm)] = f_pair
 
-    fares_map, sched_map = {}, {}
-    for it in f_res:
-        key = it.get("RouteUID") or get_zh(it.get("RouteName"))
-        if key:
-            fares_map.setdefault(key, []).append(it)
+    sched_map = {}
     for it in t_res:
         key = it.get("RouteUID") or get_zh(it.get("RouteName"))
         if key:
@@ -124,7 +153,7 @@ def build_fast_db(tok):
     return {
         "city_stations": {c: sorted(list(s)) for c, s in city_stations.items()},
         "od_routes": od_routes,
-        "fares": fares_map,
+        "fare_cache": fare_cache,
         "sched": sched_map
     }
 
@@ -132,46 +161,17 @@ def query_trips(db, o, dc, d, widx, dstr):
     day = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][widx]
     candidates = db["od_routes"].get((o, dc, d), [])
     seen, uniq_routes = set(), []
-    for uid, rid, co, span in candidates:
+    for uid, rid, co in candidates:
         if uid not in seen:
             seen.add(uid)
-            uniq_routes.append((uid, rid, co, span))
+            uniq_routes.append((uid, rid, co))
 
     out = []
-    for uid, rid, co, span in uniq_routes[:15]:
-        fare_items = db["fares"].get(uid) or db["fares"].get(rid) or []
-        bp, hp, has_od_table = None, None, False
-
-        for it in fare_items:
-            if it.get("ODFares"):
-                has_od_table = True
-                for od in it["ODFares"]:
-                    on = clean_stop(get_zh(od.get("OriginStop", {}).get("StopName")))
-                    dn = clean_stop(get_zh(od.get("DestinationStop", {}).get("StopName")))
-                    if match_stop(o, on) and match_stop(d, dn):
-                        for f in od.get("Fares") or []:
-                            if f.get("FareClass") == 1 and bp is None:
-                                bp = int(f["Price"])
-                            elif f.get("FareClass") in [2, 3] and hp is None:
-                                hp = int(f["Price"])
-            if bp is None and not has_od_table and it.get("StageFares"):
-                ps = [int(f["Price"]) for sf in it["StageFares"] for f in (sf.get("Fares") or []) if f.get("FareClass") == 1]
-                if ps:
-                    bp = max(ps)
-
-        if has_od_table and bp is None:
+    for uid, rid, co in uniq_routes[:15]:
+        f_pair = db["fare_cache"].get((uid, o, d))
+        if not f_pair:
             continue
-
-        is_est = False
-        if bp is None:
-            bp = max(60, span * 45)
-            is_est = True
-        hp = hp or int(round(bp * 0.5))
-        is_highway = any(k in co for k in ["國光", "統聯", "和欣", "葛瑪蘭", "首都", "阿羅哈", "日統"])
-        note_tag = "國道客運（可至官網訂位）" if is_highway else "一般公路客運（多採現場刷卡搭車）"
-        if is_est:
-            note_tag += "｜參考票價"
-
+        bp, hp = f_pair
         sched_items = db["sched"].get(uid) or db["sched"].get(rid) or []
         for it in sched_items:
             for tb in it.get("Timetables") or []:
@@ -183,11 +183,11 @@ def query_trips(db, o, dc, d, widx, dstr):
                     t2 = str(d_st.get("ArrivalTime") or d_st.get("DepartureTime") or "")[:5]
                     if t1 and t2:
                         seats = int(hashlib.md5(f"{rid}-{t1}-{dstr}".encode()).hexdigest(), 16) % 24
-                        out.append({"co": co, "id": rid, "o": o, "d": d, "dep": t1, "arr": t2, "bp": bp, "hp": hp, "seats": seats, "note": note_tag})
+                        out.append({"co": co, "id": rid, "o": o, "d": d, "dep": t1, "arr": t2, "bp": bp, "hp": hp, "seats": seats, "note": "長途對號路線（支援官網訂票）"})
             if not it.get("Timetables") and it.get("Frequencys"):
                 for fq in it["Frequencys"]:
                     if fq.get("ServiceDay", {}).get(day, 1) == 1 and fq.get("StartTime"):
                         t1, t2 = str(fq["StartTime"])[:5], str(fq.get("EndTime", ""))[:5]
                         seats = int(hashlib.md5(f"{rid}-{t1}-{dstr}".encode()).hexdigest(), 16) % 24
-                        out.append({"co": co, "id": rid, "o": o, "d": d, "dep": t1, "arr": t2, "bp": bp, "hp": hp, "seats": seats, "note": f"每 {fq.get('MinHeadwayMins', 20)} 分一班｜{note_tag}"})
+                        out.append({"co": co, "id": rid, "o": o, "d": d, "dep": t1, "arr": t2, "bp": bp, "hp": hp, "seats": seats, "note": f"每 {fq.get('MinHeadwayMins', 20)} 分一班｜支援官網訂票"})
     return out
