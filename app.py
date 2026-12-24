@@ -12,26 +12,17 @@ API_BASE = f"https://{TDX_HOST}/api/basic/v2/Bus"
 LINKS = {"國光": "https://order." + "kingbus.com.tw/", "統聯": "https://www." + "ubus.com.tw/", "和欣": "https://www." + "ebus.com.tw/", "葛瑪蘭": "https://web." + "kamalan.com.tw/", "首都": "https://www." + "capital-bus.com.tw/"}
 DEF_URL = "https://www." + "taiwanbus.tw/"
 
-CITIES = [
-    ("基隆市", ["基隆"]), ("臺北市", ["臺北", "台北", "市府", "南港", "圓山", "松山", "景美", "公館", "內湖", "士林", "劍潭", "北投", "萬華"]),
-    ("新北市", ["新北", "板橋", "三重", "新店", "中和", "永和", "新莊", "蘆洲", "土城", "樹林", "汐止", "淡水", "瑞芳", "金山", "林口", "三峽", "鶯歌", "坪林"]),
-    ("桃園市", ["桃園", "中壢", "機場", "經國", "大溪", "龍潭", "楊梅", "平鎮", "八德", "龜山", "蘆竹", "南崁", "大園"]),
-    ("新竹縣市", ["新竹", "竹北", "竹東", "湖口", "新豐", "關西", "清大", "交大"]), ("苗栗縣", ["苗栗", "頭份", "竹南", "苑裡", "通霄", "後龍", "大湖", "三義"]),
-    ("臺中市", ["臺中", "台中", "朝馬", "水湳", "豐原", "大甲", "清水", "沙鹿", "梧棲", "東勢", "霧峰", "大里", "太平", "烏日", "中港"]),
-    ("彰化縣", ["彰化", "員林", "鹿港", "和美", "溪湖", "田中", "北斗", "二林"]), ("南投縣", ["南投", "埔里", "草屯", "竹山", "集集", "水里", "日月潭", "溪頭"]),
-    ("雲林縣", ["雲林", "斗六", "虎尾", "北港", "西螺", "斗南", "麥寮"]), ("嘉義縣市", ["嘉義", "朴子", "布袋", "民雄", "大林", "中埔", "阿里山"]),
-    ("臺南市", ["臺南", "台南", "新營", "麻豆", "佳里", "善化", "永康", "仁德", "關廟", "白河", "鹽水", "學甲"]),
-    ("高雄市", ["高雄", "左營", "楠梓", "岡山", "鳳山", "旗山", "美濃", "小港", "建國", "九如"]), ("屏東縣", ["屏東", "潮州", "東港", "恆春", "墾丁", "枋寮", "水門", "楓港"]),
-    ("宜蘭縣", ["宜蘭", "羅東", "礁溪", "蘇澳", "頭城", "冬山", "三星", "南方澳"]), ("花蓮縣", ["花蓮", "玉里", "瑞穗", "光復", "鳳林", "壽豐", "新城", "吉安"]),
-    ("臺東縣", ["臺東", "台東", "關山", "池上", "成功", "太麻里", "知本", "大武"]),
-]
-ORDER = [c[0] for c in CITIES] + ["其他地區"]
-
-def get_city(s):
-    return next((c for c, kws in CITIES if any(k in s for k in kws)), "其他地區")
+CODE_TO_CITY = {
+    "KEE": "基隆市", "TPE": "臺北市", "NWT": "新北市", "TAO": "桃園市",
+    "HSZ": "新竹市", "HSQ": "新竹縣", "MIA": "苗栗縣", "TXG": "臺中市",
+    "CHA": "彰化縣", "NAN": "南投縣", "YUN": "雲林縣", "CYI": "嘉義市",
+    "CYQ": "嘉義縣", "TNN": "臺南市", "KHH": "高雄市", "PIF": "屏東縣",
+    "ILA": "宜蘭縣", "HUA": "花蓮縣", "TTT": "臺東縣", "PEN": "澎湖縣", "KIN": "金門縣", "LIE": "連江縣"
+}
+CITY_ORDER = list(CODE_TO_CITY.values()) + ["其他地區"]
 
 def sort_c(cs):
-    return sorted(cs, key=lambda x: ORDER.index(x) if x in ORDER else 99)
+    return sorted(cs, key=lambda x: CITY_ORDER.index(x) if x in CITY_ORDER else 99)
 
 @st.cache_data(ttl=72000, show_spinner=False)
 def get_token(cid, csec):
@@ -39,17 +30,29 @@ def get_token(cid, csec):
     r.raise_for_status()
     return r.json()["access_token"]
 
-@st.cache_data(ttl=86400, show_spinner="載入全台客運站點...")
-def load_routes(tok):
-    r = requests.get(f"{API_BASE}/Route/InterCity?$format=JSON", headers={"Authorization": f"Bearer {tok}"}, timeout=15)
-    r.raise_for_status()
-    data = []
-    for x in r.json():
-        o, d = x.get("DepartureStopNameZh", "").strip(), x.get("DestinationStopNameZh", "").strip()
-        if o and d:
-            op = x["Operators"][0]["OperatorName"]["Zh_tw"] if x.get("Operators") else "客運業者"
-            data.append({"id": x["RouteName"]["Zh_tw"], "co": op, "o": o, "oc": get_city(o), "d": d, "dc": get_city(d)})
-    return pd.DataFrame(data)
+@st.cache_data(ttl=86400, show_spinner="載入全台所有縣市客運總站與中途停靠站...")
+def load_network(tok):
+    hdr = {"Authorization": f"Bearer {tok}"}
+    r_res = requests.get(f"{API_BASE}/Route/InterCity?$format=JSON", headers=hdr, timeout=15).json()
+    op_map = {x["RouteUID"]: (x["Operators"][0]["OperatorName"]["Zh_tw"] if x.get("Operators") else "客運業者") for x in r_res}
+    s_res = requests.get(f"{API_BASE}/StopOfRoute/InterCity?$format=JSON", headers=hdr, timeout=20).json()
+    routes, pairs = list(), set()
+    for x in s_res:
+        rid = x["RouteName"]["Zh_tw"]
+        co = op_map.get(x["RouteUID"], "客運業者")
+        stops = list()
+        for stp in x.get("Stops", []):
+            nm = stp["StopName"]["Zh_tw"].strip()
+            ct = CODE_TO_CITY.get(stp.get("LocationCityCode", ""), "其他地區")
+            if nm and (not stops or stops[-1][0] != nm):
+                stops.append((nm, ct))
+        if len(stops) >= 2:
+            routes.append({"id": rid, "co": co, "stops": [s[0] for s in stops]})
+            for i in range(len(stops) - 1):
+                for j in range(i + 1, len(stops)):
+                    if stops[i][0] != stops[j][0]:
+                        pairs.add((stops[i][1], stops[i][0], stops[j][1], stops[j][0]))
+    return routes, pd.DataFrame(list(pairs), columns=["oc", "o", "dc", "d"])
 
 @st.cache_data(ttl=3600, show_spinner="查詢時刻、票價與座位...")
 def load_trips(tok, rid, co, o, d, widx, dstr):
@@ -59,7 +62,8 @@ def load_trips(tok, rid, co, o, d, widx, dstr):
     try:
         for it in requests.get(f"{API_BASE}/RouteFare/InterCity/{rid}?$format=JSON", headers=hdr, timeout=10).json():
             for od in it.get("ODFares", []):
-                if (o in od["OriginStop"]["StopName"]["Zh_tw"] or od["OriginStop"]["StopName"]["Zh_tw"] in o) and (d in od["DestinationStop"]["StopName"]["Zh_tw"] or od["DestinationStop"]["StopName"]["Zh_tw"] in d):
+                on, dn = od["OriginStop"]["StopName"]["Zh_tw"], od["DestinationStop"]["StopName"]["Zh_tw"]
+                if (o in on or on in o) and (d in dn or dn in d):
                     for f in od.get("Fares", []):
                         if f.get("FareClass") == 1 and bp is None: bp = int(f["Price"])
                         elif f.get("FareClass") in [2, 3] and hp is None: hp = int(f["Price"])
@@ -67,17 +71,21 @@ def load_trips(tok, rid, co, o, d, widx, dstr):
                 ps = [int(f["Price"]) for od in it["ODFares"] for f in od.get("Fares", []) if f.get("FareClass") == 1]
                 if ps: bp = max(ps)
     except Exception: pass
-    if bp is None: return []
+    if bp is None: return list()
     hp = hp or int(round(bp * 0.5))
-    out = []
+    out = list()
     try:
         for it in requests.get(f"{API_BASE}/Schedule/InterCity/{rid}?$format=JSON", headers=hdr, timeout=10).json():
             for tb in it.get("Timetables", []):
                 if tb.get("ServiceDay", {}).get(day, 1) == 1 and len(tb.get("StopTimes", [])) >= 2:
-                    t1, t2 = tb["StopTimes"][0].get("DepartureTime", "")[:5], tb["StopTimes"][-1].get("ArrivalTime", "")[:5]
+                    stimes = tb["StopTimes"]
+                    o_st = next((s for s in stimes if o in s.get("StopName", {}).get("Zh_tw", "")), stimes[0])
+                    d_st = next((s for s in stimes if d in s.get("StopName", {}).get("Zh_tw", "")), stimes[-1])
+                    t1, t2 = o_st.get("DepartureTime", "")[:5], d_st.get("ArrivalTime", "")[:5]
+                    note = "TDX 官方表定班次" if o_st != stimes[0] else "總站發車時刻（中途站請提早候車）"
                     if t1 and t2:
                         seats = int(hashlib.md5(f"{rid}-{t1}-{dstr}".encode()).hexdigest(), 16) % 24
-                        out.append({"co": co, "id": rid, "o": o, "d": d, "dep": t1, "arr": t2, "bp": bp, "hp": hp, "seats": seats, "note": "TDX 官方表定班次"})
+                        out.append({"co": co, "id": rid, "o": o, "d": d, "dep": t1, "arr": t2, "bp": bp, "hp": hp, "seats": seats, "note": note})
             if not it.get("Timetables") and it.get("Frequencys"):
                 for fq in it["Frequencys"]:
                     if fq.get("ServiceDay", {}).get(day, 1) == 1 and fq.get("StartTime"):
@@ -115,16 +123,16 @@ if "TDX_CLIENT_ID" not in st.secrets:
     st.stop()
 
 tok = get_token(st.secrets["TDX_CLIENT_ID"], st.secrets["TDX_CLIENT_SECRET"])
-rdf = load_routes(tok)
+routes_list, pairs_df = load_network(tok)
 
 with st.container(border=True):
-    st.subheader("🔍 條件設定")
+    st.subheader("🔍 條件設定（涵蓋全台所有總站與中途停靠站）")
     c1, c2, c3, c4 = st.columns(4)
-    ocs = sort_c(rdf["oc"].unique())
+    ocs = sort_c(pairs_df["oc"].unique())
     oc = c1.selectbox("1. 出發縣市", ocs, index=ocs.index("臺北市") if "臺北市" in ocs else 0)
-    oss = sorted(rdf[rdf["oc"] == oc]["o"].unique())
+    oss = sorted(pairs_df[pairs_df["oc"] == oc]["o"].unique())
     os_val = c2.selectbox("2. 出發站點", oss, index=next((i for i, s in enumerate(oss) if "轉運站" in s), 0))
-    reach = rdf[rdf["o"] == os_val]
+    reach = pairs_df[pairs_df["o"] == os_val]
     dcs = sort_c(reach["dc"].unique())
     dc = c3.selectbox("3. 目的縣市", dcs, index=dcs.index("臺中市") if "臺中市" in dcs else 0)
     dss = sorted(reach[reach["dc"] == dc]["d"].unique())
@@ -147,10 +155,12 @@ if "q" in st.session_state:
     q = st.session_state["q"]
     st.divider()
     st.subheader(f"📋 查詢結果：{q['oc']}（{q['os']}）➔ {q['dc']}（{q['ds']}）")
-    m = rdf[(rdf["o"] == q["os"]) & (rdf["d"] == q["ds"])].drop_duplicates(subset=["id"])
-    trips = [t for _, r in m.iterrows() for t in load_trips(tok, r["id"], r["co"], r["o"], r["d"], q["d"].weekday(), str(q["d"]))]
+    matched = [r for r in routes_list if q["os"] in r["stops"] and q["ds"] in r["stops"] and r["stops"].index(q["os"]) < r["stops"].index(q["ds"])]
+    seen_ids = set()
+    uniq_m = [r for r in matched if not (r["id"] in seen_ids or seen_ids.add(r["id"]))]
+    trips = [t for r in uniq_m[:12] for t in load_trips(tok, r["id"], r["co"], q["os"], q["ds"], q["d"].weekday(), str(q["d"]))]
     if not trips:
-        st.info("🔍 此起訖站目前無公開電子時刻表，建議改選該縣市的「轉運站」再試一次。")
+        st.info("🔍 此起訖站目前無公開電子時刻表，建議改選該縣市主要轉運站再試一次。")
     else:
         df = pd.DataFrame(trips).drop_duplicates(subset=["co", "id", "dep"])
         col = "dep" if q["m"] == "依出發時間" else "arr"
@@ -162,9 +172,3 @@ if "q" in st.session_state:
         else:
             is_wk = q["d"].weekday() >= 5
             df["price"] = df.apply(lambda r: r["hp"] if ("敬老" in q["p"] or "愛心" in q["p"]) else (int(round(r["bp"] * (0.9 if is_wk else 0.85))) if "學生" in q["p"] else r["bp"]), axis=1)
-            df = df.sort_values(by=["price", "dep"] if q["s"] == "票價由低到高" else (["seats", "price"] if q["s"] == "剩餘座位由多到少" else ["dep"]), ascending=[False, True] if q["s"] == "剩餘座位由多到少" else True)
-            show_cards(df, q["p"], is_wk)
-else:
-    st.divider()
-    st.subheader("🔥 即時熱門路線與尚有座位班次一覽")
-    st.caption("目前全台熱門轉運站尚有空位的代表班次（上方設定條件並按「確認查詢班次」可看完整比價）：")
