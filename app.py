@@ -5,7 +5,6 @@ from datetime import datetime, time
 
 st.set_page_config(page_title="全台客運比價與剩餘座位查詢", page_icon="🚌", layout="wide")
 
-# 各大客運官網訂票連結
 BOOKING_LINKS = {
     "國光客運": "https://kingbus.com.tw",
     "統聯客運": "https://ubus.com.tw",
@@ -14,7 +13,6 @@ BOOKING_LINKS = {
     "首都客運": "https://capital-bus.com.tw",
 }
 
-# 1. 取得 TDX Access Token（快取 20 小時）
 @st.cache_data(ttl=72000, show_spinner=False)
 def get_tdx_token(client_id, client_secret):
     url = "https://transportdata.tw"
@@ -27,7 +25,6 @@ def get_tdx_token(client_id, client_secret):
     res.raise_for_status()
     return res.json()["access_token"]
 
-# 2. 抓取全台國道/公路客運路線清單（快取 24 小時）
 @st.cache_data(ttl=86400, show_spinner="正在載入全台客運路線資料...")
 def fetch_intercity_routes(token):
     url = "https://transportdata.tw"
@@ -48,7 +45,6 @@ def fetch_intercity_routes(token):
             })
     return pd.DataFrame(routes)
 
-# 3. 針對符合起訖站的路線，抓取時刻表與票價
 @st.cache_data(ttl=3600, show_spinner="正在比對各家客運時刻與票價...")
 def fetch_route_details(token, route_id, company, origin, dest, weekday_idx):
     headers = {"Authorization": f"Bearer {token}"}
@@ -56,7 +52,6 @@ def fetch_route_details(token, route_id, company, origin, dest, weekday_idx):
     weekday_cols = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
     today_col = weekday_cols[weekday_idx]
 
-    # 取得票價
     base_price, half_price = None, None
     fare_url = f"https://transportdata.tw{route_id}?$format=JSON"
     try:
@@ -77,7 +72,6 @@ def fetch_route_details(token, route_id, company, origin, dest, weekday_idx):
     if half_price is None:
         half_price = int(round(base_price * 0.5))
 
-    # 取得班表
     sch_url = f"https://transportdata.tw{route_id}?$format=JSON"
     try:
         sch_res = requests.get(sch_url, headers=headers, timeout=10).json()
@@ -122,13 +116,11 @@ def calculate_price(row, passenger_type, is_weekend):
         return int(round(row["base_price"] * rate))
     return row["base_price"]
 
-# --- 主畫面介面 ---
 st.title("🚌 全台客運票價與時刻整合比價平台")
 
 has_secrets = "TDX_CLIENT_ID" in st.secrets and "TDX_CLIENT_SECRET" in st.secrets
-
 if not has_secrets:
-    st.warning("⚠️ 尚未在 Streamlit Secrets 設定 TDX 金鑰，請先至 Streamlit 後台 Settings → Secrets 填入 TDX_CLIENT_ID 與 TDX_CLIENT_SECRET。")
+    st.warning("⚠️ 尚未在 Streamlit Secrets 設定 TDX 金鑰，請至 Settings → Secrets 填入 TDX_CLIENT_ID 與 TDX_CLIENT_SECRET。")
     st.stop()
 
 try:
@@ -207,7 +199,6 @@ else:
                 border_color = "#F59E0B" if is_cheapest else "#E5E7EB"
                 badge_html = '<span style="background-color:#F59E0B; color:white; padding:3px 10px; border-radius:12px; font-weight:bold; font-size:13px;">🔥 最低票價</span>' if is_cheapest else ""
                 price_color = "#D97706" if is_cheapest else "#111827"
-
                 booking_url = next((v for k, v in BOOKING_LINKS.items() if k in row["company"]), "https://taiwanbus.tw")
 
                 c1, c2 = st.columns([5, 1])
@@ -223,3 +214,4 @@ else:
                         <div style="text-align: center; min-width: 180px;">
                             <span style="font-size: 20px; font-weight: bold; color: #111827;">{row['dep']}</span>
                             <span style="color: #9CA3AF; margin: 0 8px;">➔</span>
+                            <span style="font-size: 20px; font-weight: bold; color: #111827;">{row['arr']}</span>
