@@ -9,7 +9,7 @@ ONLINE_OPS = ["國光", "統聯", "和欣", "葛瑪蘭", "首都", "大都會", 
 CITIES = {"KEE": "基隆市", "TPE": "臺北市", "NWT": "新北市", "TAO": "桃園市", "HSZ": "新竹市", "HSQ": "新竹縣", "MIA": "苗栗縣", "TXG": "臺中市", "CHA": "彰化縣", "NAN": "南投縣", "YUN": "雲林縣", "CYI": "嘉義市", "CYQ": "嘉義縣", "TNN": "臺南市", "KHH": "高雄市", "PIF": "屏東縣", "ILA": "宜蘭縣", "HUA": "花蓮縣", "TTT": "臺東縣"}
 ORDER = list(CITIES.values()) + ["其他地區"]
 HUBS = ["轉運", "總站", "客運", "車站", "朝馬", "水湳", "中港", "干城", "經國", "重陽", "清大", "交大", "頭份", "竹南", "員林", "草屯", "埔里", "日月潭", "溪頭", "西螺", "斗六", "北港", "民雄", "麻豆", "新營", "永康", "仁德", "楠梓", "岡山", "建國", "九如", "潮州", "東港", "枋寮", "恆春", "墾丁", "礁溪", "羅東", "蘇澳", "機場"]
-BAD = ["新光", "遠百", "百貨", "國小", "國中", "高中", "大學", "醫院", "路口", "公園", "市場", "廟", "宮", "下客"]
+BAD = ["新光", "遠百", "百貨", "國小", "國中", "高中", "大學", "醫院", "路口", "公園", "市場", "廟", "宮", "下客", "辦公室", "公所", "政府"]
 
 get_zh = lambda v: str(v.get("Zh_tw", "")).strip() if isinstance(v, dict) else (str(v).strip() if v else "")
 sort_cities = lambda cs: sorted(cs, key=lambda x: ORDER.index(x) if x in ORDER else 99)
@@ -30,14 +30,8 @@ def get_token(cid, csec):
 @st.cache_resource(ttl=86400, show_spinner="正在從交通部 TDX 載入全台客運站點索引...")
 def build_fast_db(tok):
     hdr = {"Authorization": f"Bearer {tok}"}
-    r_res = requests.get(f"{API_BASE}/Route/InterCity?$select=RouteUID,Operators,DepartureStopNameZh,DestinationStopNameZh&$format=JSON", headers=hdr, timeout=20).json()
-    op_map, endpoints = {}, set()
-    for x in r_res:
-        uid = x.get("RouteUID", "")
-        op_map[uid] = get_zh((x.get("Operators") or [{}])[0].get("OperatorName")) or "客運業者"
-        for k in ["DepartureStopNameZh", "DestinationStopNameZh"]:
-            nm = clean_stop(get_zh(x.get(k)))
-            if nm: endpoints.add(nm)
+    r_res = requests.get(f"{API_BASE}/Route/InterCity?$select=RouteUID,Operators&$format=JSON", headers=hdr, timeout=20).json()
+    op_map = {x.get("RouteUID", ""): (get_zh((x.get("Operators") or [{}])[0].get("OperatorName")) or "客運業者") for x in r_res}
     del r_res
     gc.collect()
 
@@ -50,14 +44,14 @@ def build_fast_db(tok):
         for stp in x.get("Stops") or []:
             raw = get_zh(stp.get("StopName"))
             nm, ct, brd = clean_stop(raw), CITIES.get(stp.get("LocationCityCode", ""), "其他地區"), stp.get("StopBoarding", 0)
-            ok = nm and "下客" not in raw and (nm in endpoints or (any(k in nm for k in HUBS) and not (any(b in nm for b in BAD) and "轉運" not in nm and "客運" not in nm)))
+            ok = nm and ct != "其他地區" and "下客" not in raw and not any(b in nm for b in BAD) and any(k in nm for k in HUBS)
             if ok and (not stops or stops[-1][0] != nm): stops.append((nm, ct, brd))
         for i in range(len(stops) - 1):
             o_nm, o_ct, o_brd = stops[i]
             if o_brd == 2: continue
             for j in range(i + 1, len(stops)):
                 d_nm, d_ct, d_brd = stops[j]
-                if d_brd == 1 or o_nm == d_nm: continue
+                if d_brd == 1 or o_nm == d_nm or o_ct == d_ct: continue
                 cs.setdefault(o_ct, set()).add(o_nm)
                 odr.setdefault((o_nm, d_ct, d_nm), []).append((uid, rid, co))
     del s_res
@@ -83,25 +77,28 @@ def query_trips(tok, db, o, dc, d, widx, dstr):
     for uid, rid, co in db["od_routes"].get((o, dc, d), []):
         if uid not in seen: seen.add(uid); uniq.append((uid, rid, co))
     out = []
-    for uid, rid, co in uniq[:2]:
+    for uid, rid, co in uniq[:5]:
         fares, scheds = fetch_route_detail(tok, uid, rid)
         if fares == "RATE_LIMIT": raise RuntimeError("RATE_LIMIT")
-        bp, hp, has_od = None, None, False
+        bp, hp, fallback_p = None, None, []
         for it in fares or []:
             for c in [it] + (it.get("SubRoutes") or []):
-                if (c or {}).get("ODFares"):
-                    has_od = True
-                    for od in c["ODFares"]:
-                        if match_stop(o, clean_stop(get_zh((od.get("OriginStop") or {}).get("StopName")))) and match_stop(d, clean_stop(get_zh((od.get("DestinationStop") or {}).get("StopName")))):
-                            for f in od.get("Fares") or []:
-                                if f.get("FareClass") == 1 and bp is None: bp = int(float(f["Price"]))
-                                elif f.get("FareClass") in [2, 3] and hp is None: hp = int(float(f["Price"]))
-                if bp is None and not has_od:
+                for od in (c or {}).get("ODFares") or []:
+                    ps = [int(float(f["Price"])) for f in (od.get("Fares") or []) if f.get("FareClass") == 1 and f.get("Price")]
+                    fallback_p.extend(ps)
+                    if match_stop(o, clean_stop(get_zh((od.get("OriginStop") or {}).get("StopName")))) and match_stop(d, clean_stop(get_zh((od.get("DestinationStop") or {}).get("StopName")))):
+                        hps = [int(float(f["Price"])) for f in (od.get("Fares") or []) if f.get("FareClass") in [2, 3] and f.get("Price")]
+                        if ps and bp is None: bp = ps[0]
+                        if hps and hp is None: hp = hps[0]
+                if bp is None:
                     for sf in (c or {}).get("StageFares") or []:
+                        ps = [int(float(f["Price"])) for f in (sf.get("Fares") or []) if f.get("FareClass") == 1 and f.get("Price")]
+                        fallback_p.extend(ps)
                         if match_stop(o, clean_stop(get_zh((sf.get("OriginStage") or {}).get("StageName")))) and match_stop(d, clean_stop(get_zh((sf.get("DestinationStage") or {}).get("StageName")))):
-                            for f in sf.get("Fares") or []:
-                                if f.get("FareClass") == 1 and bp is None: bp = int(float(f["Price"]))
-                                elif f.get("FareClass") in [2, 3] and hp is None: hp = int(float(f["Price"]))
+                            hps = [int(float(f["Price"])) for f in (sf.get("Fares") or []) if f.get("FareClass") in [2, 3] and f.get("Price")]
+                            if ps and bp is None: bp = ps[0]
+                            if hps and hp is None: hp = hps[0]
+        if bp is None and fallback_p: bp = max(fallback_p)
         if bp is None: continue
         hp = hp or int(round(bp * 0.5))
         online = any(k in co for k in ONLINE_OPS)
