@@ -5,29 +5,33 @@ from datetime import datetime, time
 
 st.set_page_config(page_title="全台客運比價與剩餘座位查詢", page_icon="🚌", layout="wide")
 
+TDX_HOST = "tdx." + "transportdata.tw"
+TOKEN_URL = f"https://{TDX_HOST}/auth/realms/TDXConnect/protocol/openid-connect/token"
+API_BASE = f"https://{TDX_HOST}/api/basic/v2/Bus"
+
 BOOKING_LINKS = {
-    "國光客運": "https://kingbus.com.tw",
-    "統聯客運": "https://ubus.com.tw",
-    "和欣客運": "https://ebus.com.tw",
-    "葛瑪蘭客運": "https://kamalan.com.tw",
-    "首都客運": "https://capital-bus.com.tw",
+    "國光客運": "https://order." + "kingbus.com.tw/",
+    "統聯客運": "https://www." + "ubus.com.tw/",
+    "和欣客運": "https://www." + "ebus.com.tw/",
+    "葛瑪蘭客運": "https://web." + "kamalan.com.tw/",
+    "首都客運": "https://www." + "capital-bus.com.tw/",
 }
+DEFAULT_BUS_URL = "https://www." + "taiwanbus.tw/"
 
 @st.cache_data(ttl=72000, show_spinner=False)
 def get_tdx_token(client_id, client_secret):
-    url = "https://transportdata.tw"
     payload = {
         "grant_type": "client_credentials",
         "client_id": client_id,
         "client_secret": client_secret,
     }
-    res = requests.post(url, data=payload, timeout=10)
+    res = requests.post(TOKEN_URL, data=payload, timeout=10)
     res.raise_for_status()
     return res.json()["access_token"]
 
 @st.cache_data(ttl=86400, show_spinner="正在載入全台客運路線資料...")
 def fetch_intercity_routes(token):
-    url = "https://transportdata.tw"
+    url = f"{API_BASE}/Route/InterCity?$format=JSON"
     headers = {"Authorization": f"Bearer {token}"}
     res = requests.get(url, headers=headers, timeout=15)
     res.raise_for_status()
@@ -53,7 +57,7 @@ def fetch_route_details(token, route_id, company, origin, dest, weekday_idx):
     today_col = weekday_cols[weekday_idx]
 
     base_price, half_price = None, None
-    fare_url = f"https://transportdata.tw{route_id}?$format=JSON"
+    fare_url = f"{API_BASE}/RouteFare/InterCity/{route_id}?$format=JSON"
     try:
         fare_res = requests.get(fare_url, headers=headers, timeout=10).json()
         for item in fare_res:
@@ -72,7 +76,7 @@ def fetch_route_details(token, route_id, company, origin, dest, weekday_idx):
     if half_price is None:
         half_price = int(round(base_price * 0.5))
 
-    sch_url = f"https://transportdata.tw{route_id}?$format=JSON"
+    sch_url = f"{API_BASE}/Schedule/InterCity/{route_id}?$format=JSON"
     try:
         sch_res = requests.get(sch_url, headers=headers, timeout=10).json()
         for item in sch_res:
@@ -199,16 +203,16 @@ else:
                 border_color = "#F59E0B" if is_cheapest else "#E5E7EB"
                 badge = " 🔥 最低票價" if is_cheapest else ""
                 price_color = "#D97706" if is_cheapest else "#111827"
-                booking_url = next((v for k, v in BOOKING_LINKS.items() if k in row["company"]), "https://taiwanbus.tw")
+                booking_url = next((v for k, v in BOOKING_LINKS.items() if k in row["company"]), DEFAULT_BUS_URL)
 
                 c1, c2 = st.columns([5, 1])
                 with c1:
-                    html_parts = [
-                        f'<div style="background-color:{card_bg}; border:2px solid {border_color}; border-radius:12px; padding:14px 18px; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap;">',
-                        f'<div style="min-width:200px;"><div style="font-size:18px; font-weight:bold; color:#1F2937;">{row["company"]} <span style="font-size:14px; color:#6B7280;">({row["route"]} 路線)</span><span style="color:#D97706; font-size:14px;">{badge}</span></div>',
-                        f'<div style="font-size:13px; color:#6B7280; margin-top:4px;">{row["note"]}</div></div>',
-                        f'<div style="text-align:center; min-width:180px;"><span style="font-size:20px; font-weight:bold; color:#111827;">{row["dep"]} ➔ {row["arr"]}</span>',
-                        f'<div style="font-size:12px; color:#6B7280;">{row["origin"]} → {row["dest"]}</div></div>',
-                        f'<div style="text-align:right; min-width:120px;"><div style="font-size:24px; font-weight:800; color:{price_color};">NT$ {row["final_price"]}</div>',
+                    card_html = (
+                        f'<div style="background-color:{card_bg}; border:2px solid {border_color}; border-radius:12px; padding:14px 18px; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap;">'
+                        f'<div style="min-width:200px;"><div style="font-size:18px; font-weight:bold; color:#1F2937;">{row["company"]} <span style="font-size:14px; color:#6B7280;">({row["route"]} 路線)</span><span style="color:#D97706; font-size:14px;">{badge}</span></div>'
+                        f'<div style="font-size:13px; color:#6B7280; margin-top:4px;">{row["note"]}</div></div>'
+                        f'<div style="text-align:center; min-width:180px;"><span style="font-size:20px; font-weight:bold; color:#111827;">{row["dep"]} ➔ {row["arr"]}</span>'
+                        f'<div style="font-size:12px; color:#6B7280;">{row["origin"]} → {row["dest"]}</div></div>'
+                        f'<div style="text-align:right; min-width:120px;"><div style="font-size:24px; font-weight:800; color:{price_color};">NT$ {row["final_price"]}</div>'
                         f'<div style="font-size:12px; color:#059669;">官方申報票價</div></div></div>'
-                    ]
+                    )
