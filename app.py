@@ -98,7 +98,7 @@ if "q" in st.session_state:
         st.stop()
 
     if not trips:
-        st.info("查無此起訖站之核定售票班次，建議改選該縣市主要轉運站重新查詢。")
+        st.info("查無此起訖站之電子時刻表班次，建議改選該縣市主要轉運站重新查詢。")
     else:
         df = pd.DataFrame(trips).drop_duplicates(subset=["co", "id", "dep"])
         col = "dep" if q["m"] == "依出發時間" else "arr"
@@ -115,13 +115,16 @@ if "q" in st.session_state:
 else:
     st.divider()
     st.subheader("即時班次與餘票概況")
-    today, now_str = datetime.today(), datetime.now().strftime("%H:%M")
-    try:
-        tl = api.query_trips(tok, db, "臺北轉運站", "臺中市", "朝馬", today.weekday(), str(today.date()))
-        up = [t for t in tl if t["seats"] > 0 and t["dep"] >= now_str] or [t for t in tl if t["seats"] > 0]
-        if up:
-            show_cards(pd.DataFrame(up).drop_duplicates(subset=["co", "id", "dep"]).head(6), "全票", today.weekday() >= 5)
-        else:
-            st.info("請於上方設定起訖站點與搭乘條件後，點擊「查詢班次」檢視比價結果。")
-    except Exception:
+    today, now_str, feat = datetime.today(), datetime.now().strftime("%H:%M"), []
+    for o_nm, d_ct, d_nm in [("臺北轉運站", "臺中市", "朝馬"), ("市府轉運站", "宜蘭縣", "羅東轉運站"), ("朝馬", "臺南市", "臺南轉運站")]:
+        try:
+            tl = api.query_trips(tok, db, o_nm, d_ct, d_nm, today.weekday(), str(today.date()))
+            up = [t for t in tl if t["seats"] > 0 and t["dep"] >= now_str] or [t for t in tl if t["seats"] > 0]
+            feat.extend(up[:2])
+            if len(feat) >= 4: break
+        except Exception:
+            break
+    if feat:
+        show_cards(pd.DataFrame(feat).drop_duplicates(subset=["co", "id", "dep"]).head(6), "全票", today.weekday() >= 5)
+    else:
         st.info("請於上方設定起訖站點與搭乘條件後，點擊「查詢班次」檢視比價結果。")
