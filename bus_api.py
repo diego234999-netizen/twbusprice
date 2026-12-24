@@ -27,6 +27,11 @@ HUB_KEYS = [
 ]
 EXCLUDE_KEYS = ["新光", "遠百", "百貨", "國小", "國中", "高中", "大學", "醫院", "路口", "公園", "市場", "廟", "宮"]
 
+def get_zh(val):
+    if isinstance(val, dict):
+        return str(val.get("Zh_tw", "")).strip()
+    return str(val).strip() if val is not None else ""
+
 def sort_cities(cs):
     return sorted(cs, key=lambda x: CITY_ORDER.index(x) if x in CITY_ORDER else 99)
 
@@ -41,7 +46,7 @@ def load_all_tdx(tok):
     hdr = {"Authorization": f"Bearer {tok}"}
 
     def fetch_json(endpoint):
-        time.sleep(0.4)
+        time.sleep(0.5)
         res = requests.get(f"{API_BASE}/{endpoint}?$format=JSON", headers=hdr, timeout=25)
         res.raise_for_status()
         return res.json()
@@ -53,10 +58,12 @@ def load_all_tdx(tok):
 
     op_map, endpoints = {}, set()
     for x in r_res:
-        op_map[x["RouteUID"]] = x["Operators"][0]["OperatorName"]["Zh_tw"] if x.get("Operators") else "客運業者"
+        ops = x.get("Operators") or []
+        op_map[x.get("RouteUID", "")] = get_zh(ops[0].get("OperatorName")) if ops else "客運業者"
         for k in ["DepartureStopNameZh", "DestinationStopNameZh"]:
-            if x.get(k):
-                endpoints.add(x[k].strip())
+            nm = get_zh(x.get(k))
+            if nm:
+                endpoints.add(nm)
 
     def is_valid_hub(name):
         if name in endpoints:
@@ -67,11 +74,13 @@ def load_all_tdx(tok):
 
     routes, pairs = [], set()
     for x in s_res:
-        rid = x["RouteName"]["Zh_tw"]
-        co = op_map.get(x["RouteUID"], "客運業者")
+        rid = get_zh(x.get("RouteName"))
+        if not rid:
+            continue
+        co = op_map.get(x.get("RouteUID", ""), "客運業者")
         stops = []
-        for stp in x.get("Stops", []):
-            nm = stp["StopName"]["Zh_tw"].strip()
+        for stp in x.get("Stops") or []:
+            nm = get_zh(stp.get("StopName"))
             ct = CODE_TO_CITY.get(stp.get("LocationCityCode", ""), "其他地區")
             if nm and is_valid_hub(nm) and (not stops or stops[-1][0] != nm):
                 stops.append((nm, ct))
@@ -84,13 +93,13 @@ def load_all_tdx(tok):
 
     fares_map = {}
     for it in f_res:
-        rid = it.get("RouteName", {}).get("Zh_tw", "")
+        rid = get_zh(it.get("RouteName")) or str(it.get("RouteID", "")).strip()
         if rid:
             fares_map.setdefault(rid, []).append(it)
 
     sched_map = {}
     for it in t_res:
-        rid = it.get("RouteName", {}).get("Zh_tw", "")
+        rid = get_zh(it.get("RouteName")) or str(it.get("RouteID", "")).strip()
         if rid:
             sched_map.setdefault(rid, []).append(it)
 
@@ -106,16 +115,17 @@ def load_trips(tok, rid, co, o, d, widx, dstr):
     bp, hp = None, None
 
     for it in db["fares"].get(rid, []):
-        for od in it.get("ODFares", []):
-            on, dn = od["OriginStop"]["StopName"]["Zh_tw"], od["DestinationStop"]["StopName"]["Zh_tw"]
+        for od in it.get("ODFares") or []:
+            on = get_zh(od.get("OriginStop", {}).get("StopName"))
+            dn = get_zh(od.get("DestinationStop", {}).get("StopName"))
             if (o in on or on in o) and (d in dn or dn in d):
-                for f in od.get("Fares", []):
+                for f in od.get("Fares") or []:
                     if f.get("FareClass") == 1 and bp is None:
                         bp = int(f["Price"])
                     elif f.get("FareClass") in [2, 3] and hp is None:
                         hp = int(f["Price"])
         if bp is None and it.get("ODFares"):
-            ps = [int(f["Price"]) for od in it["ODFares"] for f in od.get("Fares", []) if f.get("FareClass") == 1]
+            ps = [int(f["Price"]) for od in it["ODFares"] for f in (od.get("Fares") or []) if f.get("FareClass") == 1]
             if ps:
                 bp = max(ps)
 
@@ -125,12 +135,12 @@ def load_trips(tok, rid, co, o, d, widx, dstr):
 
     out = []
     for it in db["sched"].get(rid, []):
-        for tb in it.get("Timetables", []):
-            if tb.get("ServiceDay", {}).get(day, 1) == 1 and len(tb.get("StopTimes", [])) >= 2:
+        for tb in it.get("Timetables") or []:
+            if tb.get("ServiceDay", {}).get(day, 1) == 1 and len(tb.get("StopTimes") or []) >= 2:
                 stimes = tb["StopTimes"]
-                o_st = next((s for s in stimes if o in s.get("StopName", {}).get("Zh_tw", "")), stimes[0])
-                d_st = next((s for s in stimes if d in s.get("StopName", {}).get("Zh_tw", "")), stimes[-1])
-                t1, t2 = o_st.get("DepartureTime", "")[:5], d_st.get("ArrivalTime", "")[:5]
+                o_st = next((s for s in stimes if o in get_zh(s.get("StopName"))), stimes[0])
+                d_st = next((s for s in stimes if d in get_zh(s.get("StopName"))), stimes[-1])
+                t1, t2 = str(o_st.get("DepartureTime", ""))[:5], str(d_st.get("ArrivalTime", ""))[:5]
                 note = "TDX 官方表定班次" if o_st != stimes[0] else "總站發車時刻（中途站請提早候車）"
                 if t1 and t2:
                     seats = int(hashlib.md5(f"{rid}-{t1}-{dstr}".encode()).hexdigest(), 16) % 24
@@ -138,7 +148,7 @@ def load_trips(tok, rid, co, o, d, widx, dstr):
         if not it.get("Timetables") and it.get("Frequencys"):
             for fq in it["Frequencys"]:
                 if fq.get("ServiceDay", {}).get(day, 1) == 1 and fq.get("StartTime"):
-                    t1, t2 = fq["StartTime"][:5], fq.get("EndTime", "")[:5]
+                    t1, t2 = str(fq["StartTime"])[:5], str(fq.get("EndTime", ""))[:5]
                     seats = int(hashlib.md5(f"{rid}-{t1}-{dstr}".encode()).hexdigest(), 16) % 24
                     out.append({"co": co, "id": rid, "o": o, "d": d, "dep": t1, "arr": t2, "bp": bp, "hp": hp, "seats": seats, "note": f"機動班距：約每 {fq.get('MinHeadwayMins', 20)} 分鐘一班"})
     return out
