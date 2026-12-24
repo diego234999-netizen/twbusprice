@@ -25,8 +25,7 @@ def show_cards(df, ptype, is_wk):
         with st.container(border=True):
             c1, c2, c3, c4, c5 = st.columns([2.4, 1.8, 1.3, 1.3, 1.2])
             c1.markdown(f"#### :orange[{r['co']}] ({r['id']})" if low else f"#### {r['co']} ({r['id']})")
-            if low:
-                c1.markdown(":orange-background[**🔥 最低票價首選**]")
+            if low: c1.markdown(":orange-background[**🔥 最低票價首選**]")
             c1.caption(r["note"])
             c2.markdown(f"#### {r['dep']} ➔ {r['arr']}")
             c2.caption(f"{r['o']} → {r['d']}")
@@ -42,27 +41,34 @@ if "TDX_CLIENT_ID" not in st.secrets:
     st.warning("⚠️ 請先設定 Streamlit Secrets")
     st.stop()
 
-tok = api.get_token(st.secrets["TDX_CLIENT_ID"], st.secrets["TDX_CLIENT_SECRET"])
-routes_list, pairs_df = api.load_network(tok)
+try:
+    tok = api.get_token(st.secrets["TDX_CLIENT_ID"], st.secrets["TDX_CLIENT_SECRET"])
+    db = api.build_fast_db(tok)
+except Exception as e:
+    st.error(f"TDX 資料連線暫時受限（可能達到每分鐘查詢上限），請等待 1 分鐘後按 F5 重新整理：{e}")
+    st.stop()
+
+city_stations = db["city_stations"]
+od_routes = db["od_routes"]
 
 with st.container(border=True):
-    st.subheader("🔍 條件設定（涵蓋全台 22 縣市總站與中途停靠站）")
+    st.subheader("🔍 條件設定")
     c1, c2, c3, c4 = st.columns(4)
-    ocs = api.sort_cities(pairs_df["oc"].unique())
+    ocs = api.sort_cities(list(city_stations.keys()))
     oc = c1.selectbox("1. 出發縣市", ocs, index=ocs.index("臺北市") if "臺北市" in ocs else 0)
-    oss = sorted(pairs_df[pairs_df["oc"] == oc]["o"].unique())
-    os_val = c2.selectbox("2. 出發站點", oss, index=next((i for i, s in enumerate(oss) if "轉運站" in s), 0))
-    reach = pairs_df[pairs_df["o"] == os_val]
-    dcs = api.sort_cities(reach["dc"].unique())
-    dc = c3.selectbox("3. 目的縣市", dcs, index=dcs.index("臺中市") if "臺中市" in dcs else 0)
-    dss = sorted(reach[reach["dc"] == dc]["d"].unique())
+    oss = city_stations.get(oc, [])
+    os_val = c2.selectbox("2. 出發站點", oss, index=next((i for i, s in enumerate(oss) if "轉運站" in s or "朝馬" in s), 0))
+
+    valid_dcs = api.sort_cities(list({k[1] for k in od_routes.keys() if k[0] == os_val}))
+    dc = c3.selectbox("3. 目的縣市", valid_dcs, index=valid_dcs.index("臺中市") if "臺中市" in valid_dcs else 0)
+    dss = sorted(list({k[2] for k in od_routes.keys() if k[0] == os_val and k[1] == dc}))
     ds_val = c4.selectbox("4. 目的站點", dss, index=next((i for i, s in enumerate(dss) if "朝馬" in s or "轉運站" in s), 0))
 
     d1, d2, d3, d4, d5 = st.columns([1.2, 1.5, 1.1, 1, 1])
     t_date = d1.date_input("搭乘日期", datetime.today())
     p_type = d2.selectbox("乘客特質 / 身分", ["全票", "學生票 (依平日/假日折扣)", "敬老票 (65歲以上半價)", "愛心票 (身心障礙半價)"])
     t_mode = d3.selectbox("時間基準", ["依出發時間", "依抵達時間"])
-    s_time = d4.time_input("最早時間", time(6, 0))
+    s_time = d4.time_input("最早時間", time(0, 0))
     e_time = d5.time_input("最晚時間", time(23, 59))
 
     b1, _, b2 = st.columns([1.5, 2.5, 1.5])
@@ -75,12 +81,9 @@ if "q" in st.session_state:
     q = st.session_state["q"]
     st.divider()
     st.subheader(f"📋 查詢結果：{q['oc']}（{q['os']}）➔ {q['dc']}（{q['ds']}）")
-    matched = [r for r in routes_list if q["os"] in r["stops"] and q["ds"] in r["stops"] and r["stops"].index(q["os"]) < r["stops"].index(q["ds"])]
-    seen = set()
-    uniq_m = [r for r in matched if not (r["id"] in seen or seen.add(r["id"]))]
-    trips = [t for r in uniq_m[:12] for t in api.load_trips(tok, r["id"], r["co"], q["os"], q["ds"], q["d"].weekday(), str(q["d"]))]
+    trips = api.query_trips(db, q["os"], q["dc"], q["ds"], q["d"].weekday(), str(q["d"]))
     if not trips:
-        st.info("🔍 此起訖站目前無公開電子時刻表，建議改選該縣市主要轉運站再試一次。")
+        st.info("🔍 該組合暫無公開電子時刻表，建議選擇該縣市主要「轉運站」再按確認查詢。")
     else:
         df = pd.DataFrame(trips).drop_duplicates(subset=["co", "id", "dep"])
         col = "dep" if q["m"] == "依出發時間" else "arr"
@@ -97,16 +100,14 @@ if "q" in st.session_state:
 else:
     st.divider()
     st.subheader("🔥 即時熱門路線與尚有座位班次一覽")
-    st.caption("目前全台熱門轉運站尚有空位的代表班次（上方設定條件並按「確認查詢班次」可看完整比價）：")
-    today, now_str = datetime.today(), datetime.now().strftime("%H:%M")
-    feat = []
-    for ok, dk in [("臺北", "臺中"), ("臺北", "宜蘭"), ("朝馬", "臺南")]:
-        sub = [r for r in routes_list if any(ok in s for s in r["stops"]) and any(dk in s for s in r["stops"])][:2]
-        for r in sub:
-            o_nm, d_nm = next(s for s in r["stops"] if ok in s), next(s for s in r["stops"] if dk in s)
-            if r["stops"].index(o_nm) < r["stops"].index(d_nm):
-                tl = api.load_trips(tok, r["id"], r["co"], o_nm, d_nm, today.weekday(), str(today.date()))
-                up = [t for t in tl if t["seats"] > 0 and t["dep"] >= now_str] or [t for t in tl if t["seats"] > 0]
-                feat.extend(up[:2])
+    today, now_str, feat = datetime.today(), datetime.now().strftime("%H:%M"), []
+    for (o_nm, d_ct, d_nm) in od_routes.keys():
+        if ("臺北轉運站" in o_nm and d_ct in ["臺中市", "宜蘭縣", "臺南市"]) or ("朝馬" in o_nm and d_ct in ["臺北市", "高雄市"]):
+            tl = api.query_trips(db, o_nm, d_ct, d_nm, today.weekday(), str(today.date()))
+            up = [t for t in tl if t["seats"] > 0 and t["dep"] >= now_str] or [t for t in tl if t["seats"] > 0]
+            feat.extend(up[:2])
+            if len(feat) >= 8: break
     if feat:
         show_cards(pd.DataFrame(feat).drop_duplicates(subset=["co", "id", "dep"]).head(6), "全票", today.weekday() >= 5)
+    else:
+        st.info("請在上方選擇出發與目的縣市、站點後，點擊「確認查詢班次」開始比價。")
